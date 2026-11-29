@@ -1,7 +1,7 @@
 //! Удаление программы VC. Пользовательские данные сохраняются по умолчанию.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
