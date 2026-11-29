@@ -249,27 +249,41 @@ mod tests {
     use std::sync::mpsc;
 
     /// Мини-SOCKS5 сервер, отвечающий `HTTP/1.1 204` на любой CONNECT.
-    fn fake_socks() -> u16 {
+    fn fake_socks() -> (u16, mpsc::Receiver<bool>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        let (request_tx, request_rx) = mpsc::channel();
         std::thread::spawn(move || {
             for mut c in l.incoming().flatten().take(1) {
                 let mut b = [0u8; 3];
-                c.read_exact(&mut b).unwrap();
-                c.write_all(&[5, 0]).unwrap();
+                if c.read_exact(&mut b).is_err() || c.write_all(&[5, 0]).is_err() {
+                    let _ = request_tx.send(false);
+                    return;
+                }
                 let mut h = [0u8; 5];
-                c.read_exact(&mut h).unwrap();
+                if c.read_exact(&mut h).is_err() {
+                    let _ = request_tx.send(false);
+                    return;
+                }
                 let mut rest = vec![0u8; h[4] as usize + 2];
-                c.read_exact(&mut rest).unwrap();
-                assert_eq!(&rest[..h[4] as usize], TEST_HOST.as_bytes());
-                c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+                if c.read_exact(&mut rest).is_err() {
+                    let _ = request_tx.send(false);
+                    return;
+                }
+                let host_ok = h[3] == 3 && &rest[..h[4] as usize] == TEST_HOST.as_bytes();
+                if c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).is_err() {
+                    let _ = request_tx.send(false);
+                    return;
+                }
                 let mut req = [0u8; 17];
-                c.read_exact(&mut req).unwrap();
-                assert!(req.starts_with(b"GET /generate_204"));
-                c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                let request_ok = c.read_exact(&mut req).is_ok() && req.starts_with(b"GET /generate_204");
+                // Отправляем HTTP-ответ до передачи результата проверки запроса:
+                // ошибка тестового стенда больше не маскируется как «нет ответа».
+                let response_ok = c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").is_ok();
+                let _ = request_tx.send(host_ok && request_ok && response_ok);
             }
         });
-        port
+        (port, request_rx)
     }
 
     #[test]
@@ -281,9 +295,10 @@ mod tests {
 
     #[test]
     fn socks_http_probe() {
-        let port = fake_socks();
+        let (port, request_rx) = fake_socks();
         let result = http_via_socks(port, Duration::from_secs(3));
         assert!(result.is_ok(), "probe failed: {result:?}");
+        assert!(request_rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false), "SOCKS server received an unexpected request");
         let closed = free_ports(1).unwrap()[0];
         assert!(http_via_socks(closed, Duration::from_secs(1)).is_err());
     }
@@ -311,7 +326,7 @@ mod tests {
             let bin = CoreBin { kind, path: PathBuf::from(path) };
             let dir = std::env::temp_dir().join(format!("vc-probe-{}", crate::model::new_id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let up = fake_socks();
+            let (up, _request_rx) = fake_socks();
             let ok = crate::uri::parse_link(&format!("socks5://127.0.0.1:{up}#ok")).unwrap();
             let dead_port = free_ports(1).unwrap()[0];
             let dead = crate::uri::parse_link(&format!("socks5://127.0.0.1:{dead_port}#dead")).unwrap();
