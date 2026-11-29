@@ -970,10 +970,10 @@ impl VcApp {
                     None => self.toast("Введите корректный домен или URL", ToastKind::Error),
                 }
             }
-            if let Some(index) = remove_domain {
-                if index < self.settings.bypass_domains.len() {
-                    self.settings.bypass_domains.remove(index);
-                }
+            if let Some(index) = remove_domain
+                && index < self.settings.bypass_domains.len()
+            {
+                self.settings.bypass_domains.remove(index);
             }
             if add_app {
                 match vc::model::normalize_bypass_app(&self.bypass_app_input) {
@@ -987,10 +987,10 @@ impl VcApp {
                     None => self.toast("Укажите имя EXE или полный путь к EXE", ToastKind::Error),
                 }
             }
-            if let Some(index) = remove_app {
-                if index < self.settings.bypass_apps.len() {
-                    self.settings.bypass_apps.remove(index);
-                }
+            if let Some(index) = remove_app
+                && index < self.settings.bypass_apps.len()
+            {
+                self.settings.bypass_apps.remove(index);
             }
             ui.add_space(12.0);
 

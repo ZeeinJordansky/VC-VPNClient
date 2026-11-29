@@ -716,17 +716,19 @@ mod tests {
 
     #[test]
     fn settings_sanitize_bypass_lists_and_remove_duplicates() {
-        let mut settings = Settings::default();
-        settings.bypass_domains = vec![
-            "EXAMPLE.com".into(),
-            "https://example.com/path".into(),
-            "invalid".into(),
-        ];
-        settings.bypass_apps = vec![
-            "chrome.exe".into(),
-            "chrome.exe".into(),
-            "relative\\browser.exe".into(),
-        ];
+        let mut settings = Settings {
+            bypass_domains: vec![
+                "EXAMPLE.com".into(),
+                "https://example.com/path".into(),
+                "invalid".into(),
+            ],
+            bypass_apps: vec![
+                "chrome.exe".into(),
+                "chrome.exe".into(),
+                "relative\\browser.exe".into(),
+            ],
+            ..Default::default()
+        };
         settings.sanitize();
         assert_eq!(settings.bypass_domains, vec!["example.com"]);
         assert_eq!(settings.bypass_apps, vec!["chrome.exe"]);
