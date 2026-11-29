@@ -248,45 +248,53 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    /// Мини-SOCKS5 сервер, отвечающий `HTTP/1.1 204` на любой CONNECT.
+    /// Обрабатывает один SOCKS5 CONNECT и отвечает локальным HTTP 204.
+    fn serve_fake_socks(mut c: TcpStream) -> bool {
+        let _ = c.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut greeting = [0u8; 3];
+        if c.read_exact(&mut greeting).is_err() || greeting != [5, 1, 0] {
+            return false;
+        }
+        if c.write_all(&[5, 0]).is_err() {
+            return false;
+        }
+
+        let mut request = [0u8; 5];
+        if c.read_exact(&mut request).is_err() {
+            return false;
+        }
+        if request[..4] != [5, 1, 0, 3] {
+            return false;
+        }
+
+        let mut address = vec![0u8; request[4] as usize + 2];
+        if c.read_exact(&mut address).is_err() {
+            return false;
+        }
+        let host_ok = &address[..request[4] as usize] == TEST_HOST.as_bytes();
+        if c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).is_err() {
+            return false;
+        }
+
+        let mut http_request = [0u8; 17];
+        let request_ok = c.read_exact(&mut http_request).is_ok()
+            && http_request.starts_with(b"GET /generate_204");
+        let response_ok = c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").is_ok();
+        host_ok && request_ok && response_ok
+    }
+
+    /// Мини-SOCKS5 сервер для интеграционных тестов с реальным ядром.
     fn fake_socks() -> (u16, mpsc::Receiver<bool>) {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let (request_tx, request_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = ready_tx.send(());
-            for mut c in l.incoming().flatten().take(1) {
-                // Серверный timeout длиннее клиентского, чтобы при нагрузке
-                // тестовый стенд не закрывал соединение раньше HTTP-пробы.
-                let _ = c.set_read_timeout(Some(Duration::from_secs(15)));
-                let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
-                let mut b = [0u8; 3];
-                if c.read_exact(&mut b).is_err() || c.write_all(&[5, 0]).is_err() {
-                    let _ = request_tx.send(false);
-                    return;
-                }
-                let mut h = [0u8; 5];
-                if c.read_exact(&mut h).is_err() {
-                    let _ = request_tx.send(false);
-                    return;
-                }
-                let mut rest = vec![0u8; h[4] as usize + 2];
-                if c.read_exact(&mut rest).is_err() {
-                    let _ = request_tx.send(false);
-                    return;
-                }
-                let host_ok = h[3] == 3 && &rest[..h[4] as usize] == TEST_HOST.as_bytes();
-                if c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).is_err() {
-                    let _ = request_tx.send(false);
-                    return;
-                }
-                let mut req = [0u8; 17];
-                let request_ok = c.read_exact(&mut req).is_ok() && req.starts_with(b"GET /generate_204");
-                // Отправляем HTTP-ответ до передачи результата проверки запроса:
-                // ошибка тестового стенда больше не маскируется как «нет ответа».
-                let response_ok = c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").is_ok();
-                let _ = request_tx.send(host_ok && request_ok && response_ok);
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = request_tx.send(serve_fake_socks(stream));
             }
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).expect("fake SOCKS server did not start");
@@ -302,10 +310,26 @@ mod tests {
 
     #[test]
     fn socks_http_probe() {
-        let (port, request_rx) = fake_socks();
-        let result = http_via_socks(port, Duration::from_secs(5));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let client = std::thread::spawn(move || http_via_socks(port, Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("fake SOCKS server did not accept the probe: {error}"),
+            }
+        };
+
+        assert!(serve_fake_socks(stream), "fake SOCKS server received an unexpected request");
+        let result = client.join().expect("probe client thread panicked");
         assert!(result.is_ok(), "probe failed: {result:?}");
-        assert!(request_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false), "SOCKS server received an unexpected request");
+
         let closed = free_ports(1).unwrap()[0];
         assert!(http_via_socks(closed, Duration::from_secs(1)).is_err());
     }
