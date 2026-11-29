@@ -39,18 +39,18 @@ pub fn http_via_socks(port: u16, timeout: Duration) -> Result<u32, String> {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "таймаут".to_string(),
         _ => "нет ответа".to_string(),
     };
-    s.write_all(&[5, 1, 0]).map_err(io)?;
+    s.write_all(&[5, 1, 0]).map_err(|e| io_at("SOCKS greeting", e))?;
     let mut hello = [0u8; 2];
-    s.read_exact(&mut hello).map_err(io)?;
+    s.read_exact(&mut hello).map_err(|e| io_at("SOCKS greeting response", e))?;
     if hello != [5, 0] {
         return Err("ошибка SOCKS".into());
     }
     let mut req = vec![5, 1, 0, 3, TEST_HOST.len() as u8];
     req.extend_from_slice(TEST_HOST.as_bytes());
     req.extend_from_slice(&TEST_PORT.to_be_bytes());
-    s.write_all(&req).map_err(io)?;
+    s.write_all(&req).map_err(|e| io_at("SOCKS CONNECT request", e))?;
     let mut head = [0u8; 4];
-    s.read_exact(&mut head).map_err(io)?;
+    s.read_exact(&mut head).map_err(|e| io_at("SOCKS CONNECT response", e))?;
     if head[1] != 0 {
         return Err("сервер не соединился".into());
     }
@@ -59,19 +59,19 @@ pub fn http_via_socks(port: u16, timeout: Duration) -> Result<u32, String> {
         4 => 16 + 2,
         3 => {
             let mut len = [0u8; 1];
-            s.read_exact(&mut len).map_err(io)?;
+            s.read_exact(&mut len).map_err(|e| io_at("SOCKS address length", e))?;
             len[0] as usize + 2
         }
         _ => return Err("ошибка SOCKS".into()),
     };
     let mut rest = vec![0u8; skip];
-    s.read_exact(&mut rest).map_err(io)?;
+    s.read_exact(&mut rest).map_err(|e| io_at("SOCKS address", e))?;
     s.write_all(format!("GET /generate_204 HTTP/1.1\r\nHost: {TEST_HOST}\r\nUser-Agent: VC\r\nConnection: close\r\n\r\n").as_bytes())
-        .map_err(io)?;
+        .map_err(|e| io_at("HTTP request", e))?;
     let mut line = Vec::with_capacity(64);
     loop {
         let mut byte = [0u8; 1];
-        s.read_exact(&mut byte).map_err(io)?;
+        s.read_exact(&mut byte).map_err(|e| io_at("HTTP response", e))?;
         line.push(byte[0]);
         if line.ends_with(b"\r\n") {
             break;
@@ -86,6 +86,14 @@ pub fn http_via_socks(port: u16, timeout: Duration) -> Result<u32, String> {
         return Err("таймаут".into());
     }
     Ok((start.elapsed().as_millis().min(u32::MAX as u128) as u32).max(1))
+}
+
+fn io_at(stage: &str, error: std::io::Error) -> String {
+    let detail = match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "таймаут",
+        _ => "нет ответа",
+    };
+    format!("{stage}: {detail}")
 }
 
 fn validate_probe_status(line: &str) -> Result<(), String> {
