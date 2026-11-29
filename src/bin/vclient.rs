@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -55,12 +55,12 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn load_control(path: &PathBuf) -> Option<ControlInfo> {
+fn load_control(path: &Path) -> Option<ControlInfo> {
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-fn start_application(control_file: &PathBuf) -> Result<ControlInfo, String> {
+fn start_application(control_file: &Path) -> Result<ControlInfo, String> {
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let app = current.with_file_name("VC.exe");
     if !app.is_file() {
