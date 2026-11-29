@@ -416,38 +416,6 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str, 
     let _ = stream.flush();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn bounded_http_line_accepts_valid_lines_and_eof() {
-        let mut input = Cursor::new(b"Host: 127.0.0.1:1234\r\n\r\n".to_vec());
-        assert_eq!(
-            read_bounded_line(&mut input, 64).unwrap().unwrap(),
-            b"Host: 127.0.0.1:1234\r\n"
-        );
-        assert_eq!(read_bounded_line(&mut input, 64).unwrap().unwrap(), b"\r\n");
-        assert!(read_bounded_line(&mut input, 64).unwrap().is_none());
-    }
-
-    #[test]
-    fn bounded_http_line_rejects_long_or_incomplete_lines() {
-        let mut long = Cursor::new(b"123456789\n".to_vec());
-        assert_eq!(
-            read_bounded_line(&mut long, 8).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        let mut incomplete = Cursor::new(b"Host: value".to_vec());
-        assert_eq!(
-            read_bounded_line(&mut incomplete, 32).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-    }
-}
-
 const DASHBOARD: &str = r#"<!doctype html>
 <html lang="ru">
 <head>
@@ -622,3 +590,35 @@ button:hover{background:#30414d;border-color:#637684}button:disabled{opacity:.5;
 </script>
 </body>
 </html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_http_line_accepts_valid_lines_and_eof() {
+        let mut input = Cursor::new(b"Host: 127.0.0.1:1234\r\n\r\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut input, 64).unwrap().unwrap(),
+            b"Host: 127.0.0.1:1234\r\n"
+        );
+        assert_eq!(read_bounded_line(&mut input, 64).unwrap().unwrap(), b"\r\n");
+        assert!(read_bounded_line(&mut input, 64).unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_http_line_rejects_long_or_incomplete_lines() {
+        let mut long = Cursor::new(b"123456789\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut long, 8).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut incomplete = Cursor::new(b"Host: value".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut incomplete, 32).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}
