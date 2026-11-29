@@ -257,7 +257,9 @@ mod tests {
         std::thread::spawn(move || {
             let _ = ready_tx.send(());
             for mut c in l.incoming().flatten().take(1) {
-                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                // Серверный timeout длиннее клиентского, чтобы при нагрузке
+                // тестовый стенд не закрывал соединение раньше HTTP-пробы.
+                let _ = c.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
                 let mut b = [0u8; 3];
                 if c.read_exact(&mut b).is_err() || c.write_all(&[5, 0]).is_err() {
