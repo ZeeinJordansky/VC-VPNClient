@@ -416,6 +416,7 @@ pub fn build_probe(items: &[(&Server, u16)]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uri::parse_link;
 
     #[test]
     fn ss_plugins() {
