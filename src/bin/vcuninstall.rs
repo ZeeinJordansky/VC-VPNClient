@@ -1,7 +1,7 @@
 //! Удаление программы VC. Пользовательские данные сохраняются по умолчанию.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 fn main() {
@@ -87,7 +87,7 @@ fn schedule_install_folder_removal(directory: &Path) -> Result<(), String> {
     let script_path = std::env::temp_dir().join(format!(
         "vc-uninstall-{}-{}.ps1",
         installer_pid,
-        crate::model::new_id()
+        vc::model::new_id()
     ));
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
