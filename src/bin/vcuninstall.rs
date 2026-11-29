@@ -14,6 +14,14 @@ fn main() {
 fn run() -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = executable.parent().ok_or("Не удалось определить папку приложения")?.to_path_buf();
+    if is_protected_install_directory(&install_dir) {
+        return Err("Отказ от удаления: выбранный путь похож на системный каталог или корень диска.".into());
+    }
+    for required in ["VC.exe", "vclient.exe", "VCupdater.exe", "VCuninstall.exe"] {
+        if !install_dir.join(required).is_file() {
+            return Err(format!("В папке не найден комплект VC ({required}). Запустите VCuninstall.exe из распакованного архива VC-VPNClient."));
+        }
+    }
     let (paths, _) = vc::storage::Paths::resolve(vc::storage::default_bootstrap_dir());
 
     print!("Закройте VC, если приложение запущено, затем нажмите Enter: ");
@@ -64,10 +72,56 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn is_protected_install_directory(directory: &Path) -> bool {
+    if directory.parent().is_none() {
+        return true;
+    }
+
+    let name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        name.as_str(),
+        "windows" | "program files" | "program files (x86)" | "programdata" | "users" | "common files"
+    ) {
+        return true;
+    }
+
+    ["WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .any(|known| same_path(directory, &known))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left = left.canonicalize().unwrap_or_else(|_| left.to_path_buf());
+    let right = right.canonicalize().unwrap_or_else(|_| right.to_path_buf());
+    left == right
+}
+
 fn is_inside(candidate: &Path, parent: &Path) -> bool {
     let candidate = candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
     let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
     candidate == parent || candidate.starts_with(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_install_directory_names_are_rejected() {
+        for name in ["Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users"] {
+            assert!(is_protected_install_directory(Path::new("C:\\").join(name).as_path()), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_application_subfolder_is_not_rejected_by_name() {
+        assert!(!is_protected_install_directory(Path::new("C:\\Apps\\VC-VPNClient")));
+    }
 }
 
 #[cfg(windows)]
