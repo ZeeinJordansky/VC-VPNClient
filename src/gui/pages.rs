@@ -903,7 +903,7 @@ impl VcApp {
                         );
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if self.settings.web_enabled { "Состояние: включена" } else { "Состояние: выключена" }).color(p.muted).size(12.5));
+                        ui.label(RichText::new(if self.web_server.as_ref().is_some_and(|server| server.is_enabled()) { "Состояние: включена" } else { "Состояние: выключена" }).color(p.muted).size(12.5));
                         if self.settings.web_enabled
                             && ui.button("Открыть в браузере").clicked()
                             && let Some(server) = &self.web_server
