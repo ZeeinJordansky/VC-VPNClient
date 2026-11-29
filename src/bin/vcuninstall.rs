@@ -67,7 +67,7 @@ fn is_inside(candidate: &Path, parent: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn schedule_install_folder_removal(directory: &PathBuf) -> Result<(), String> {
+fn schedule_install_folder_removal(directory: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let quoted = directory.to_string_lossy().replace('"', "");
     let script = format!("ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{quoted}\"");
@@ -81,6 +81,6 @@ fn schedule_install_folder_removal(directory: &PathBuf) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn schedule_install_folder_removal(_directory: &PathBuf) -> Result<(), String> {
+fn schedule_install_folder_removal(_directory: &Path) -> Result<(), String> {
     Err("Удаление поддерживается в Windows.".into())
 }

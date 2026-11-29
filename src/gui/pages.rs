@@ -81,7 +81,7 @@ impl VcApp {
 
                     let drag_width = (ui.available_width() - 136.0).max(0.0);
                     let (_, rect) = ui.allocate_space(vec2(drag_width, 28.0));
-                    let drag = ui.interact(rect, ui.id().with("window-drag"), Sense::click_and_drag());
+                    let drag = ui.interact(rect, ui.scope_id().with("window-drag"), Sense::click_and_drag());
                     if drag.drag_started() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
