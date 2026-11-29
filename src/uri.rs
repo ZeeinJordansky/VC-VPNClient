@@ -1,9 +1,11 @@
-//! Разбор ссылок-приглашений: vless://, vmess://, trojan://, ss://.
+//! Разбор ссылок-приглашений: vless://, vmess://, trojan://, ss:// (с плагинами
+//! SIP003), hysteria2:// (hy2://), hysteria://, tuic://, wireguard:// (wg://),
+//! anytls://, naive+https:// (naive+quic://), socks:// (socks5://), ssr://.
 //!
 //! Ввод недоверенный (буфер обмена, подписки), поэтому длина ограничена,
 //! а все ошибки возвращаются понятным текстом, а не паникой.
 
-use crate::model::{Protocol, Server, Transport, new_id};
+use crate::model::{ProtoOpts, Protocol, Server, Transport, new_id};
 use base64::Engine;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
@@ -123,9 +125,14 @@ pub fn parse_link(link: &str) -> Result<Server, String> {
         "trojan" => parse_url_style(link, Protocol::Trojan)?,
         "vmess" => parse_vmess(link)?,
         "ss" => parse_ss(link)?,
-        "hysteria2" | "hy2" | "hysteria" | "tuic" | "wireguard" | "wg" => {
-            return Err(format!("Протокол {scheme} пока не поддерживается"));
-        }
+        "hysteria2" | "hy2" => parse_hysteria2(link)?,
+        "hysteria" => parse_hysteria(link)?,
+        "tuic" => parse_tuic(link)?,
+        "wireguard" | "wg" => parse_wireguard(link)?,
+        "anytls" => parse_anytls(link)?,
+        "naive+https" | "naive+quic" => parse_naive(link)?,
+        "socks" | "socks5" => parse_socks(link)?,
+        "ssr" => parse_ssr(link)?,
         _ => return Err(format!("Неизвестная схема {scheme}")),
     };
     validate(&mut server)?;
@@ -147,10 +154,31 @@ fn validate(s: &mut Server) -> Result<(), String> {
     if s.port == 0 {
         return Err("Не указан порт".into());
     }
-    if s.secret.is_empty() {
+    let secret_optional = matches!(s.protocol, Protocol::Socks | Protocol::Hysteria);
+    if s.secret.is_empty() && !secret_optional {
         return Err("Нет ключа/пароля пользователя".into());
     }
+    if s.protocol == Protocol::WireGuard {
+        if s.opts.peer_public_key.is_empty() {
+            return Err("Для WireGuard нужен публичный ключ сервера (publickey)".into());
+        }
+        if s.opts.local_address.is_empty() {
+            return Err("Для WireGuard нужен адрес интерфейса (address)".into());
+        }
+        for key in [&s.secret, &s.opts.peer_public_key] {
+            if decode_base64_lenient(key).map(|k| k.len()) != Some(32) {
+                return Err("Некорректный ключ WireGuard".into());
+            }
+        }
+    }
     let t = &mut s.transport;
+    if !matches!(s.protocol, Protocol::Vless | Protocol::Vmess | Protocol::Trojan) {
+        // У остальных протоколов свой транспорт; поле нужно только для отображения.
+        if t.security.is_empty() {
+            t.security = "none".into();
+        }
+        return Ok(());
+    }
     t.network = normalize_network(&t.network)?;
     t.security = match t.security.to_ascii_lowercase().as_str() {
         "" | "none" => "none".into(),
@@ -176,9 +204,9 @@ fn normalize_network(n: &str) -> Result<String, String> {
         "xhttp" | "splithttp" => "xhttp",
         "httpupgrade" => "httpupgrade",
         "kcp" | "mkcp" => "kcp",
-        "h2" | "http" | "quic" => {
-            return Err(format!("Транспорт {n} удалён из современных версий xray"));
-        }
+        // В Xray эти транспорты удалены; их обслуживают sing-box и mihomo.
+        "h2" | "http" => "h2",
+        "quic" => "quic",
         other => return Err(format!("Неизвестный транспорт {other}")),
     }
     .to_string())
@@ -225,6 +253,7 @@ fn parse_url_style(link: &str, protocol: Protocol) -> Result<Server, String> {
         }
         _ => String::new(),
     };
+    let insecure = is_true(&get("allowInsecure")) || is_true(&get("insecure"));
     Ok(Server {
         name,
         protocol,
@@ -234,8 +263,13 @@ fn parse_url_style(link: &str, protocol: Protocol) -> Result<Server, String> {
         method,
         flow: get("flow"),
         transport,
+        opts: ProtoOpts { insecure, ..Default::default() },
         ..Default::default()
     })
+}
+
+fn is_true(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
 fn transport_from(get: &dyn Fn(&str) -> String, network: &str, security: &str) -> Transport {
@@ -351,20 +385,55 @@ fn parse_vmess(link: &str) -> Result<Server, String> {
     })
 }
 
-const SS_METHODS: [&str; 10] = [
+/// Шифры, которые понимает хотя бы одно из ядер. Какие из них поддерживает
+/// конкретное ядро, решает `cores::support`.
+pub const SS_METHODS: [&str; 18] = [
     "aes-128-gcm",
+    "aes-192-gcm",
     "aes-256-gcm",
-    "chacha20-poly1305",
     "chacha20-ietf-poly1305",
-    "xchacha20-poly1305",
     "xchacha20-ietf-poly1305",
     "2022-blake3-aes-128-gcm",
     "2022-blake3-aes-256-gcm",
     "2022-blake3-chacha20-poly1305",
     "none",
+    "aes-128-ctr",
+    "aes-192-ctr",
+    "aes-256-ctr",
+    "aes-128-cfb",
+    "aes-192-cfb",
+    "aes-256-cfb",
+    "rc4-md5",
+    "chacha20-ietf",
+    "xchacha20",
 ];
 
-/// ss:// — SIP002 (`ss://base64(method:pass)@host:port#name`, в т.ч. с
+/// Плагины SIP003, встроенные в sing-box и mihomo.
+pub const SS_PLUGINS: [&str; 2] = ["obfs-local", "v2ray-plugin"];
+
+fn normalize_ss_method(m: &str) -> String {
+    match m.trim().to_ascii_lowercase().as_str() {
+        "chacha20-poly1305" => "chacha20-ietf-poly1305".into(),
+        "xchacha20-poly1305" => "xchacha20-ietf-poly1305".into(),
+        "plain" => "none".into(),
+        other => other.into(),
+    }
+}
+
+/// `plugin=obfs-local;obfs=http;obfs-host=a.com` → (`obfs-local`, `obfs=http;obfs-host=a.com`).
+fn parse_ss_plugin(raw: &str) -> Result<(String, String), String> {
+    let raw = pct(raw);
+    let (name, opts) = raw.split_once(';').unwrap_or((raw.as_str(), ""));
+    let name = match name.trim() {
+        "simple-obfs" | "obfs-local" | "obfs" => "obfs-local",
+        "v2ray-plugin" | "v2ray" => "v2ray-plugin",
+        "" => return Ok((String::new(), String::new())),
+        other => return Err(format!("Плагин Shadowsocks {other} не поддерживается (доступны obfs-local и v2ray-plugin)")),
+    };
+    Ok((name.to_string(), opts.trim().to_string()))
+}
+
+/// ss:// — SIP002 (`ss://base64(method:pass)@host:port/?plugin=...#name`, в т.ч. с
 /// percent-encoded userinfo для 2022-шифров) и старый формат `ss://base64(method:pass@host:port)`.
 fn parse_ss(link: &str) -> Result<Server, String> {
     let body = &link["ss://".len()..];
@@ -376,8 +445,11 @@ fn parse_ss(link: &str) -> Result<Server, String> {
         Some((b, q)) => (b.trim_end_matches('/'), q),
         None => (body.trim_end_matches('/'), ""),
     };
-    if query.split('&').any(|kv| kv.starts_with("plugin=") && kv.len() > "plugin=".len()) {
-        return Err("Плагины Shadowsocks (SIP003) не поддерживаются xray".into());
+    let mut opts = ProtoOpts::default();
+    if let Some(raw) = query.split('&').find_map(|kv| kv.strip_prefix("plugin=")) {
+        let (plugin, plugin_opts) = parse_ss_plugin(raw)?;
+        opts.plugin = plugin;
+        opts.plugin_opts = plugin_opts;
     }
     let (userinfo, hostport) = match body.rsplit_once('@') {
         Some((u, h)) => {
@@ -392,9 +464,9 @@ fn parse_ss(link: &str) -> Result<Server, String> {
         }
     };
     let (method, password) = userinfo.split_once(':').ok_or("Нет метода шифрования")?;
-    let method = method.trim().to_ascii_lowercase();
+    let method = normalize_ss_method(method);
     if !SS_METHODS.contains(&method.as_str()) {
-        return Err(format!("Шифр {method} не поддерживается xray"));
+        return Err(format!("Шифр {method} не поддерживается"));
     }
     let (address, port) = split_host_port(&hostport)?;
     Ok(Server {
@@ -405,6 +477,412 @@ fn parse_ss(link: &str) -> Result<Server, String> {
         secret: password.to_string(),
         method,
         transport: Transport { network: "tcp".into(), security: "none".into(), ..Default::default() },
+        opts,
+        ..Default::default()
+    })
+}
+
+/// Части ссылки вида `scheme://[userinfo@]host:port[/][?query][#name]`, разобранные
+/// вручную: у hysteria2 в порте бывает список (`443,20000-30000`), который не
+/// принимает URL-парсер.
+struct RawLink {
+    userinfo: Option<String>,
+    host: String,
+    /// Порт как есть (может быть списком для перескока портов).
+    port_spec: String,
+    query: Vec<(String, String)>,
+    name: String,
+}
+
+impl RawLink {
+    fn parse(link: &str) -> Result<RawLink, String> {
+        let (_, rest) = link.split_once("://").ok_or("Нет схемы ссылки")?;
+        let (rest, name) = match rest.split_once('#') {
+            Some((r, n)) => (r, pct(n)),
+            None => (rest, String::new()),
+        };
+        let (rest, query) = match rest.split_once('?') {
+            Some((r, q)) => (r, q),
+            None => (rest, ""),
+        };
+        let rest = rest.trim_end_matches('/');
+        let (userinfo, hostport) = match rest.rsplit_once('@') {
+            Some((u, h)) => (Some(u.to_string()), h),
+            None => (None, rest),
+        };
+        let (host, port_spec) = if let Some(r) = hostport.strip_prefix('[') {
+            let (h, p) = r.split_once(']').ok_or("Некорректный IPv6-адрес")?;
+            (h.to_string(), p.strip_prefix(':').unwrap_or("").to_string())
+        } else {
+            match hostport.split_once(':') {
+                Some((h, p)) => (h.to_string(), p.to_string()),
+                None => (hostport.to_string(), String::new()),
+            }
+        };
+        let query = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        Ok(RawLink { userinfo, host: pct(&host), port_spec, query, name })
+    }
+
+    fn get(&self, key: &str) -> String {
+        self.query.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim().to_string()).unwrap_or_default()
+    }
+
+    fn get_any(&self, keys: &[&str]) -> String {
+        keys.iter().map(|k| self.get(k)).find(|v| !v.is_empty()).unwrap_or_default()
+    }
+
+    fn flag(&self, keys: &[&str]) -> bool {
+        keys.iter().any(|k| is_true(&self.get(k)))
+    }
+
+    /// Первый порт из спецификации; полная спецификация — если это список/диапазон.
+    fn ports(&self, default: Option<u16>) -> Result<(u16, String), String> {
+        let spec = self.port_spec.trim();
+        if spec.is_empty() {
+            return default.map(|p| (p, String::new())).ok_or_else(|| "Не указан порт".to_string());
+        }
+        let first = spec.split([',', '-']).next().unwrap_or("");
+        let port: u16 = first.trim().parse().map_err(|_| "Некорректный порт".to_string())?;
+        if spec.contains([',', '-']) {
+            validate_port_spec(spec)?;
+            Ok((port, spec.to_string()))
+        } else {
+            Ok((port, String::new()))
+        }
+    }
+
+    fn user(&self) -> String {
+        self.userinfo.as_deref().map(pct).unwrap_or_default()
+    }
+
+    /// `user:pass` → (user, pass) с percent-декодированием каждой части.
+    fn user_pass(&self) -> (String, String) {
+        let raw = self.userinfo.clone().unwrap_or_default();
+        match raw.split_once(':') {
+            Some((u, p)) => (pct(u), pct(p)),
+            None => (pct(&raw), String::new()),
+        }
+    }
+}
+
+/// `443,20000-30000` — список портов и диапазонов.
+fn validate_port_spec(spec: &str) -> Result<(), String> {
+    for part in spec.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let a: u16 = a.trim().parse().map_err(|_| "Некорректный список портов".to_string())?;
+        let b: u16 = b.trim().parse().map_err(|_| "Некорректный список портов".to_string())?;
+        if a == 0 || b < a {
+            return Err("Некорректный диапазон портов".into());
+        }
+    }
+    Ok(())
+}
+
+fn tls_transport(l: &RawLink, sni_keys: &[&str]) -> Transport {
+    Transport {
+        network: String::new(),
+        security: "tls".into(),
+        sni: l.get_any(sni_keys),
+        alpn: split_list(&l.get("alpn")),
+        fingerprint: l.get("fp"),
+        ..Default::default()
+    }
+}
+
+/// SHA-256 сертификата в hex: допускаем двоеточия и любой регистр.
+fn normalize_pin(pin: &str) -> String {
+    let hex: String = pin.chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) { hex } else { String::new() }
+}
+
+fn mbps(v: &str) -> u32 {
+    v.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)
+}
+
+/// hysteria2://auth@host:port/?sni=&insecure=1&obfs=salamander&obfs-password=&pinSHA256=&mport=#name
+fn parse_hysteria2(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, mut ports) = l.ports(Some(443))?;
+    let mport = l.get("mport");
+    if ports.is_empty() && !mport.is_empty() {
+        validate_port_spec(&mport)?;
+        ports = mport;
+    }
+    let mut transport = tls_transport(&l, &["sni", "peer"]);
+    transport.pinned_cert_sha256 = normalize_pin(&l.get("pinSHA256"));
+    let obfs = l.get("obfs").to_ascii_lowercase();
+    if !obfs.is_empty() && obfs != "none" && obfs != "salamander" {
+        return Err(format!("Обфускация {obfs} для Hysteria2 не поддерживается"));
+    }
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Hysteria2,
+        address: l.host.clone(),
+        port,
+        // Официальный клиент склеивает user:pass в одну строку авторизации.
+        secret: l.user(),
+        transport,
+        opts: ProtoOpts {
+            insecure: l.flag(&["insecure", "allowInsecure"]),
+            obfs: if obfs == "salamander" { obfs } else { String::new() },
+            obfs_password: l.get_any(&["obfs-password", "obfs_password"]),
+            server_ports: ports,
+            up_mbps: mbps(&l.get_any(&["upmbps", "up"])),
+            down_mbps: mbps(&l.get_any(&["downmbps", "down"])),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// hysteria://host:port?protocol=udp&auth=&peer=&insecure=1&upmbps=&downmbps=&alpn=&obfs=xplus&obfsParam=#name
+fn parse_hysteria(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, mut ports) = l.ports(None)?;
+    let mport = l.get("mport");
+    if ports.is_empty() && !mport.is_empty() {
+        validate_port_spec(&mport)?;
+        ports = mport;
+    }
+    let mut transport = tls_transport(&l, &["peer", "sni"]);
+    if transport.alpn.is_empty() {
+        transport.alpn = vec!["hysteria".into()];
+    }
+    let protocol = l.get("protocol").to_ascii_lowercase();
+    transport.mode = match protocol.as_str() {
+        "" | "udp" => String::new(),
+        "wechat-video" | "faketcp" => protocol,
+        other => return Err(format!("Режим Hysteria {other} не поддерживается")),
+    };
+    let up = mbps(&l.get_any(&["upmbps", "up"]));
+    let down = mbps(&l.get_any(&["downmbps", "down"]));
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Hysteria,
+        address: l.host.clone(),
+        port,
+        secret: l.get_any(&["auth", "auth_str"]),
+        transport,
+        opts: ProtoOpts {
+            insecure: l.flag(&["insecure", "allowInsecure"]),
+            // obfs=xplus — тип, а пароль в obfsParam; встречается и форма obfs=<пароль>.
+            obfs_password: {
+                let p = l.get_any(&["obfsParam", "obfs-password"]);
+                let o = l.get("obfs");
+                if p.is_empty() && !o.eq_ignore_ascii_case("xplus") { o } else { p }
+            },
+            server_ports: ports,
+            // Hysteria v1 требует указать полосу; без неё берём умеренные значения.
+            up_mbps: if up == 0 { 50 } else { up },
+            down_mbps: if down == 0 { 100 } else { down },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// tuic://uuid:password@host:port?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=&allow_insecure=1#name
+fn parse_tuic(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(None)?;
+    let (uuid, password) = l.user_pass();
+    let uuid = if uuid.is_empty() { l.get("uuid") } else { uuid };
+    let password = if password.is_empty() { l.get("password") } else { password };
+    let mut transport = tls_transport(&l, &["sni", "peer"]);
+    if transport.alpn.is_empty() {
+        transport.alpn = vec!["h3".into()];
+    }
+    let cc = l.get_any(&["congestion_control", "congestion-controller", "congestion"]).to_ascii_lowercase();
+    let cc = match cc.as_str() {
+        "" => String::new(),
+        "cubic" | "new_reno" | "bbr" => cc,
+        "newreno" | "new-reno" => "new_reno".into(),
+        other => return Err(format!("Алгоритм перегрузки {other} для TUIC не поддерживается")),
+    };
+    let relay = l.get_any(&["udp_relay_mode", "udp-relay-mode"]).to_ascii_lowercase();
+    let relay = match relay.as_str() {
+        "" | "native" | "quic" => relay,
+        other => return Err(format!("Режим UDP {other} для TUIC не поддерживается")),
+    };
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Tuic,
+        address: l.host.clone(),
+        port,
+        secret: uuid,
+        transport,
+        opts: ProtoOpts {
+            password,
+            insecure: l.flag(&["allow_insecure", "insecure", "allowInsecure", "skip-cert-verify"]),
+            congestion: cc,
+            udp_relay_mode: relay,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// `1,2,3` или base64 (`U4An`) → 3 байта.
+fn parse_reserved(v: &str) -> Result<Vec<u8>, String> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = if v.contains(',') || v.chars().all(|c| c.is_ascii_digit()) {
+        v.split(',').map(|x| x.trim().parse::<u8>()).collect::<Result<Vec<u8>, _>>().map_err(|_| "Некорректный reserved".to_string())?
+    } else {
+        decode_base64_lenient(v).ok_or("Некорректный reserved")?
+    };
+    if bytes.len() != 3 {
+        return Err("reserved должен содержать 3 байта".into());
+    }
+    Ok(bytes)
+}
+
+fn normalize_cidr(a: &str) -> Result<String, String> {
+    let a = a.trim();
+    let (ip, prefix) = a.split_once('/').unwrap_or((a, ""));
+    let ip: std::net::IpAddr = ip.trim().parse().map_err(|_| format!("Некорректный адрес WireGuard {a}"))?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix: u8 = if prefix.is_empty() { max } else { prefix.parse().map_err(|_| format!("Некорректный адрес WireGuard {a}"))? };
+    if prefix > max {
+        return Err(format!("Некорректный адрес WireGuard {a}"));
+    }
+    Ok(format!("{ip}/{prefix}"))
+}
+
+/// wireguard://privatekey@host:port?publickey=&address=10.0.0.2/32,fd00::2/128&reserved=1,2,3&mtu=1280&presharedkey=#name
+fn parse_wireguard(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(51820))?;
+    let private_key = {
+        let u = l.user();
+        if u.is_empty() { l.get_any(&["privatekey", "private_key", "secretKey"]) } else { u }
+    };
+    let address: Vec<String> = split_list(&l.get_any(&["address", "ip", "local_address"]))
+        .iter()
+        .map(|a| normalize_cidr(a))
+        .collect::<Result<_, _>>()?;
+    let mtu = l.get("mtu");
+    let mtu: u16 = if mtu.is_empty() { 0 } else { mtu.parse().map_err(|_| "Некорректный MTU".to_string())? };
+    if mtu != 0 && !(576..=9000).contains(&mtu) {
+        return Err("MTU WireGuard должен быть от 576 до 9000".into());
+    }
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::WireGuard,
+        address: l.host.clone(),
+        port,
+        secret: private_key,
+        transport: Transport { security: "none".into(), ..Default::default() },
+        opts: ProtoOpts {
+            peer_public_key: l.get_any(&["publickey", "public_key", "peer_public_key", "peer"]),
+            preshared_key: l.get_any(&["presharedkey", "pre_shared_key", "psk"]),
+            local_address: address,
+            reserved: parse_reserved(&l.get("reserved"))?,
+            mtu,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// anytls://password@host:port?sni=&insecure=1#name
+fn parse_anytls(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(443))?;
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::AnyTls,
+        address: l.host.clone(),
+        port,
+        secret: l.user(),
+        transport: tls_transport(&l, &["sni", "peer"]),
+        opts: ProtoOpts { insecure: l.flag(&["insecure", "allowInsecure"]), ..Default::default() },
+        ..Default::default()
+    })
+}
+
+/// naive+https://user:pass@host:port#name (и naive+quic://).
+fn parse_naive(link: &str) -> Result<Server, String> {
+    let quic = link.to_ascii_lowercase().starts_with("naive+quic");
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(443))?;
+    let (user, pass) = l.user_pass();
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Naive,
+        address: l.host.clone(),
+        port,
+        secret: pass,
+        transport: tls_transport(&l, &["sni", "peer"]),
+        opts: ProtoOpts { username: user, quic, insecure: l.flag(&["insecure", "allowInsecure"]), ..Default::default() },
+        ..Default::default()
+    })
+}
+
+/// socks://base64(user:pass)@host:port#name (v2rayN) или socks5://user:pass@host:port.
+fn parse_socks(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(1080))?;
+    let (user, pass) = match l.userinfo.as_deref() {
+        None | Some("") => (String::new(), String::new()),
+        Some(raw) if raw.contains(':') => l.user_pass(),
+        Some(raw) => match decode_base64_text(&pct(raw)) {
+            Some(d) => match d.split_once(':') {
+                Some((u, p)) => (u.to_string(), p.to_string()),
+                None => (d, String::new()),
+            },
+            None => (pct(raw), String::new()),
+        },
+    };
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Socks,
+        address: l.host.clone(),
+        port,
+        secret: pass,
+        transport: Transport { security: "none".into(), ..Default::default() },
+        opts: ProtoOpts { username: user, ..Default::default() },
+        ..Default::default()
+    })
+}
+
+/// ssr://base64(host:port:protocol:method:obfs:base64(pass)/?obfsparam=&protoparam=&remarks=)
+fn parse_ssr(link: &str) -> Result<Server, String> {
+    let text = decode_base64_text(&link["ssr://".len()..]).ok_or("Некорректная ssr-ссылка")?;
+    let (main, query) = text.split_once("/?").or_else(|| text.split_once('?')).unwrap_or((text.as_str(), ""));
+    let mut parts = main.rsplitn(6, ':');
+    let pass_b64 = parts.next().ok_or("Некорректная ssr-ссылка")?;
+    let obfs = parts.next().ok_or("Некорректная ssr-ссылка")?;
+    let method = parts.next().ok_or("Некорректная ssr-ссылка")?;
+    let protocol = parts.next().ok_or("Некорректная ssr-ссылка")?;
+    let port: u16 = parts.next().ok_or("Некорректная ssr-ссылка")?.parse().map_err(|_| "Некорректный порт".to_string())?;
+    let host = parts.next().ok_or("Некорректная ssr-ссылка")?.trim_start_matches('[').trim_end_matches(']');
+    let b64 = |v: &str| decode_base64_text(v).unwrap_or_default();
+    // Значения — base64 (часто стандартный алфавит с `+`), поэтому не
+    // form-urlencoded: `+` нельзя превращать в пробел.
+    let q: Vec<(String, String)> = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), pct(v)))
+        .collect();
+    let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| b64(v)).unwrap_or_default();
+    Ok(Server {
+        name: get("remarks"),
+        protocol: Protocol::Ssr,
+        address: host.to_string(),
+        port,
+        secret: b64(pass_b64),
+        method: method.to_ascii_lowercase(),
+        transport: Transport { security: "none".into(), ..Default::default() },
+        opts: ProtoOpts {
+            obfs: obfs.to_string(),
+            obfs_password: get("obfsparam"),
+            ssr_protocol: protocol.to_string(),
+            ssr_protocol_param: get("protoparam"),
+            ..Default::default()
+        },
         ..Default::default()
     })
 }
@@ -508,14 +986,96 @@ mod tests {
     }
 
     #[test]
-    fn ss_plugin_rejected() {
+    fn ss_plugins() {
         let ui = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("aes-256-gcm:x");
-        assert!(parse_link(&format!("ss://{ui}@1.2.3.4:8388/?plugin=obfs-local%3Bobfs%3Dhttp#p")).is_err());
+        let s = parse_link(&format!("ss://{ui}@1.2.3.4:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dbing.com#p")).unwrap();
+        assert_eq!(s.opts.plugin, "obfs-local");
+        assert_eq!(s.opts.plugin_opts, "obfs=http;obfs-host=bing.com");
+        let s = parse_link(&format!("ss://{ui}@1.2.3.4:443/?plugin=v2ray-plugin%3Btls%3Bhost%3Da.com%3Bpath%3D%2Fws#v")).unwrap();
+        assert_eq!(s.opts.plugin, "v2ray-plugin");
+        let s = parse_link(&format!("ss://{ui}@1.2.3.4:443?plugin=simple-obfs%3Bobfs%3Dtls#v")).unwrap();
+        assert_eq!(s.opts.plugin, "obfs-local");
+        assert!(parse_link(&format!("ss://{ui}@1.2.3.4:8388/?plugin=kcptun#p")).is_err());
+    }
+
+    #[test]
+    fn hysteria2_links() {
+        let s = parse_link("hysteria2://user:p%40ss@example.com:443,20000-30000/?sni=real.com&insecure=1&obfs=salamander&obfs-password=ob&pinSHA256=AB:CD#Hy").unwrap();
+        assert_eq!(s.protocol, Protocol::Hysteria2);
+        assert_eq!(s.secret, "user:p@ss");
+        assert_eq!(s.port, 443);
+        assert_eq!(s.opts.server_ports, "443,20000-30000");
+        assert_eq!(s.transport.sni, "real.com");
+        assert!(s.opts.insecure);
+        assert_eq!(s.opts.obfs, "salamander");
+        assert_eq!(s.opts.obfs_password, "ob");
+        assert_eq!(s.transport.pinned_cert_sha256, "", "короткий pin отбрасывается");
+        let s = parse_link("hy2://pw@1.2.3.4?mport=1000-2000#x").unwrap();
+        assert_eq!(s.port, 443);
+        assert_eq!(s.opts.server_ports, "1000-2000");
+        assert!(parse_link("hy2://pw@1.2.3.4:443?obfs=gecko").is_err());
+        assert!(parse_link("hy2://pw@1.2.3.4:443,9-1").is_err());
+    }
+
+    #[test]
+    fn hysteria_tuic_anytls_naive_socks() {
+        let s = parse_link("hysteria://a.com:443?protocol=udp&auth=secret&peer=b.com&insecure=1&upmbps=10&downmbps=50&obfsParam=xyz#h1").unwrap();
+        assert_eq!((s.protocol, s.secret.as_str(), s.opts.up_mbps, s.opts.down_mbps), (Protocol::Hysteria, "secret", 10, 50));
+        assert_eq!(s.transport.sni, "b.com");
+        assert_eq!(s.opts.obfs_password, "xyz");
+
+        let s = parse_link(&format!("tuic://{UUID}:pa%3Ass@t.com:8443?congestion_control=bbr&udp_relay_mode=quic&alpn=h3&sni=t.com&allow_insecure=1#t")).unwrap();
+        assert_eq!(s.secret, UUID);
+        assert_eq!(s.opts.password, "pa:ss");
+        assert_eq!(s.opts.congestion, "bbr");
+        assert_eq!(s.opts.udp_relay_mode, "quic");
+        assert!(s.opts.insecure);
+
+        let s = parse_link("anytls://pw@a.com:443?sni=a.com#any").unwrap();
+        assert_eq!((s.protocol, s.secret.as_str()), (Protocol::AnyTls, "pw"));
+
+        let s = parse_link("naive+quic://us:pw@n.com:443#n").unwrap();
+        assert_eq!((s.protocol, s.opts.username.as_str(), s.secret.as_str(), s.opts.quic), (Protocol::Naive, "us", "pw", true));
+
+        let ui = base64::engine::general_purpose::STANDARD.encode("u:p");
+        let s = parse_link(&format!("socks://{ui}@1.2.3.4:1080#s")).unwrap();
+        assert_eq!((s.opts.username.as_str(), s.secret.as_str()), ("u", "p"));
+        let s = parse_link("socks5://1.2.3.4:1080").unwrap();
+        assert!(s.secret.is_empty());
+    }
+
+    #[test]
+    fn wireguard_links() {
+        let k = "cH8Ff5lLXhl9VtHx6SPBxPCpkoe5yBdrzGJvjwwsuEY=";
+        let l = format!("wireguard://{}@162.159.192.1:2408?publickey={}&address=172.16.0.2,fd01::2/128&reserved=1,2,3&mtu=1280#warp", url::form_urlencoded::byte_serialize(k.as_bytes()).collect::<String>(), url::form_urlencoded::byte_serialize(k.as_bytes()).collect::<String>());
+        let s = parse_link(&l).unwrap();
+        assert_eq!(s.protocol, Protocol::WireGuard);
+        assert_eq!(s.secret, k);
+        assert_eq!(s.opts.local_address, vec!["172.16.0.2/32", "fd01::2/128"]);
+        assert_eq!(s.opts.reserved, vec![1, 2, 3]);
+        assert_eq!(s.opts.mtu, 1280);
+        let s = parse_link(&format!("wg://{k}@1.2.3.4:51820?publickey={k}&address=10.0.0.2/32&reserved=U4An")).unwrap();
+        assert_eq!(s.opts.reserved.len(), 3);
+        assert!(parse_link(&format!("wg://{k}@1.2.3.4:51820?address=10.0.0.2")).is_err(), "без publickey");
+        assert!(parse_link(&format!("wg://short@1.2.3.4:51820?publickey={k}&address=10.0.0.2")).is_err());
+    }
+
+    #[test]
+    fn ssr_link() {
+        let b = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+        let body = format!("1.2.3.4:8388:auth_aes128_md5:aes-256-cfb:tls1.2_ticket_auth:{}/?obfsparam={}&remarks={}", b("pw"), b("a.com"), b("Имя"));
+        let s = parse_link(&format!("ssr://{}", b(&body))).unwrap();
+        assert_eq!((s.protocol, s.port, s.secret.as_str(), s.name.as_str()), (Protocol::Ssr, 8388, "pw", "Имя"));
+        assert_eq!(s.opts.ssr_protocol, "auth_aes128_md5");
+        assert_eq!(s.opts.obfs_password, "a.com");
+        // Стандартный base64 с `+` в параметрах не должен портиться.
+        let body = format!("1.2.3.4:8388:origin:aes-256-cfb:plain:{}/?remarks=YWI+Pj4", b("pw"));
+        assert_eq!(parse_link(&format!("ssr://{}", b(&body))).unwrap().name, "ab>>>");
     }
 
     #[test]
     fn garbage_is_rejected_without_panic() {
-        for bad in ["", "vless://", "vless://@:0", "vmess://!!!", "ss://", "ss://@", "trojan://x@host", "foo://a", "vless://u@h:99999", "ss://YWVzLTI1Ni1nY206eA@[::1"] {
+        for bad in ["", "vless://", "vless://@:0", "vmess://!!!", "ss://", "ss://@", "trojan://x@host", "foo://a", "vless://u@h:99999", "ss://YWVzLTI1Ni1nY206eA@[::1", "hy2://", "tuic://@:1", "wg://", "ssr://!!", "ssr://YQ", "anytls://@a.com:443", "naive+https://a.com"] {
             assert!(parse_link(bad).is_err(), "{bad}");
         }
         let long = format!("vless://{}@a.com:1", "a".repeat(MAX_LINK_LEN));
@@ -523,8 +1083,11 @@ mod tests {
     }
 
     #[test]
-    fn removed_transport_rejected() {
-        assert!(parse_link(&format!("vless://{UUID}@a.com:443?type=h2")).is_err());
+    fn h2_and_quic_transports_parse() {
+        assert_eq!(parse_link(&format!("vless://{UUID}@a.com:443?type=h2&security=tls")).unwrap().transport.network, "h2");
+        assert_eq!(parse_link(&format!("vless://{UUID}@a.com:443?type=http&security=tls")).unwrap().transport.network, "h2");
+        assert_eq!(parse_link(&format!("vless://{UUID}@a.com:443?type=quic&security=tls")).unwrap().transport.network, "quic");
+        assert!(parse_link(&format!("vless://{UUID}@a.com:443?type=bogus")).is_err());
     }
 
     #[test]

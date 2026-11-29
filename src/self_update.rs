@@ -6,7 +6,7 @@
 //! перезаписать, но можно переименовать: текущий файл становится `VC.exe.old`
 //! и удаляется при следующем запуске.
 
-use crate::core_update::Progress;
+use crate::core_install::Progress;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -47,10 +47,6 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     matches!((parse_version(remote), parse_version(current)), (Some(r), Some(c)) if r > c)
 }
 
-fn download_prefix() -> String {
-    format!("https://github.com/{REPO}/releases/download/")
-}
-
 /// Разбирает ответ `GET /repos/{REPO}/releases/latest`.
 pub fn parse_release(json: &str) -> Result<Release, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|_| "GitHub вернул некорректный ответ".to_string())?;
@@ -66,7 +62,7 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     let sums_url = url_of(SUMS_ASSET).ok_or("В релизе нет SHA256SUMS.txt — обновление без проверки не устанавливается")?;
     // Скачиваем только из релизов этого репозитория: подменённый ответ не уведёт на чужой сервер.
     for u in [&exe_url, &sums_url] {
-        if !u.starts_with(&download_prefix()) {
+        if !crate::net::is_release_download_url(u, REPO) {
             return Err("Ссылка на файл обновления ведёт не на GitHub-репозиторий VC".into());
         }
     }

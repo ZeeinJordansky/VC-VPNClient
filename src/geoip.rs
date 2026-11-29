@@ -36,6 +36,7 @@ impl IpInfo {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names)] // имена сервисов: ipwho.is, ip.sb, ipinfo.io
 enum Format {
     IpWhoIs,
     IpSb,

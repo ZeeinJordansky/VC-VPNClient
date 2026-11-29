@@ -1,9 +1,10 @@
 //! Сеанс VPN: подготовка конфигурации, запуск ядра, системный прокси и откат.
 
-use crate::model::{Server, Settings, VpnMode};
+use crate::core_process::{CoreBin, CoreProcess};
+use crate::cores::Choice;
+use crate::model::{CoreKind, Server, Settings, VpnMode};
 use crate::storage::Paths;
 use crate::xray_config::{self, BuildOptions};
-use crate::xray_process::XrayProcess;
 use std::net::{IpAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const CANCELLED: &str = "Подключение отменено";
 
 pub struct Session {
-    process: XrayProcess,
+    process: CoreProcess,
+    pub core: CoreKind,
     pub mode: VpnMode,
     pub server_id: String,
     pub server_name: String,
@@ -49,8 +51,12 @@ fn resolve_server(server: &Server) -> Result<Option<IpAddr>, String> {
 /// включается, а запущенное ядро сразу останавливается.
 pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &AtomicBool) -> Result<Session, String> {
     paths.ensure_dirs().map_err(|e| format!("Папка данных недоступна: {e}"))?;
-    let xray = crate::xray_process::locate(&paths.core_dir())
-        .ok_or("Ядро xray не установлено. Откройте «Настройки», раздел «Ядро Xray», и нажмите «Скачать ядро Xray».")?;
+    let (core, partial) = match crate::cores::choose_installed(&server, &settings, &paths.core_dir()) {
+        Choice::Use { core, note } => (core, note),
+        Choice::Need(kind) => return Err(need_core_message(kind)),
+        Choice::Unsupported(reason) => return Err(reason),
+    };
+    let bin = CoreBin::locate(core, &paths.core_dir()).ok_or_else(|| need_core_message(core))?;
 
     let mut resolved_ip = None;
     match settings.mode {
@@ -58,8 +64,9 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
             if !crate::platform::is_elevated() {
                 return Err("Режим «Весь трафик» требует прав администратора. Перезапустите VC от имени администратора.".into());
             }
-            let wintun = xray.with_file_name("wintun.dll");
-            if cfg!(windows) && !wintun.is_file() {
+            // sing-box и mihomo содержат Wintun внутри, Xray нужен wintun.dll рядом.
+            let wintun = bin.path.with_file_name("wintun.dll");
+            if cfg!(windows) && core == CoreKind::Xray && !wintun.is_file() {
                 return Err("Рядом с xray.exe нет wintun.dll — переустановите ядро в настройках.".into());
             }
             resolved_ip = resolve_server(&server)?;
@@ -82,14 +89,14 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         tun_dns: settings.tun_dns.clone(),
         resolved_ip,
     };
-    let config = xray_config::build(&server, &opts);
-    let config_path = paths.runtime_dir().join("config.json");
-    crate::storage::write_json_atomic(&config_path, &config).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
+    let config = crate::cores::build_config(core, &server, &opts);
+    let config_path = paths.runtime_dir().join(format!("config.{}", core.config_ext()));
+    crate::storage::write_atomic(&config_path, config.as_bytes()).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
 
     let cleanup_config = || {
         let _ = std::fs::remove_file(&config_path);
     };
-    if let Err(e) = crate::xray_process::test_config(&xray, &config_path, cancel) {
+    if let Err(e) = bin.test_config(&config_path, cancel) {
         cleanup_config();
         return Err(e);
     }
@@ -97,7 +104,7 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         cleanup_config();
         return Err(CANCELLED.into());
     }
-    let process = match XrayProcess::start(&xray, &config_path, &paths.xray_log()) {
+    let process = match CoreProcess::start(&bin, &config_path, &paths.core_log()) {
         Ok(p) => p,
         Err(e) => {
             cleanup_config();
@@ -105,8 +112,18 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         }
     };
 
+    let mut notes = Vec::new();
+    if core == CoreKind::Xray {
+        notes.extend(xray_config::compatibility_notes(&server));
+    } else if let Some(n) = partial {
+        notes.push(n);
+    }
+    if core != settings.core {
+        notes.push(format!("{} не поддерживает этот сервер — подключено через {}.", settings.core.label(), core.label()));
+    }
     let mut session = Session {
         process,
+        core,
         mode: settings.mode,
         server_id: server.id.clone(),
         server_name: server.name.clone(),
@@ -114,8 +131,8 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         socks_port: settings.socks_port,
         http_port: settings.http_port,
         proxy_applied: false,
-        notes: xray_config::compatibility_notes(&server),
-        log_path: paths.xray_log(),
+        notes,
+        log_path: paths.core_log(),
         backup_path: paths.proxy_backup_file(),
         config_path: config_path.clone(),
         closed: false,
@@ -135,8 +152,24 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
             }
         }
     }
-    log::info!("Подключено: сервер «{}», режим {:?}", session.server_name, session.mode);
+    log::info!("Подключено: сервер «{}», режим {:?}, ядро {}", session.server_name, session.mode, core.label());
     Ok(session)
+}
+
+/// Удаляет остатки конфигураций после сбоя: в них ключи серверов.
+pub fn remove_runtime_leftovers(runtime_dir: &std::path::Path) {
+    let Ok(dir) = std::fs::read_dir(runtime_dir) else { return };
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let leftover = name.starts_with("config.") || name.starts_with("probe-") || name.ends_with(".test.log");
+        if leftover && e.path().is_file() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+pub fn need_core_message(kind: CoreKind) -> String {
+    format!("Для этого сервера нужно ядро {0}. Откройте «Настройки», раздел «Ядро», и нажмите «Скачать {0}».", kind.label())
 }
 
 impl Session {
@@ -151,7 +184,7 @@ impl Session {
     /// Проверяет, жив ли процесс ядра. `Some(причина)` — ядро завершилось само.
     pub fn check(&mut self) -> Option<String> {
         let status = self.process.poll_exit()?;
-        Some(XrayProcess::exit_reason(&self.log_path, status))
+        Some(self.process.exit_reason(&self.log_path, status))
     }
 
     /// Останавливает ядро и возвращает системный прокси. Идемпотентно.
@@ -191,7 +224,7 @@ mod tests {
         let boot = std::env::temp_dir().join(format!("vc-conn-{}", crate::model::new_id()));
         let (paths, _) = Paths::resolve(boot.clone());
         paths.ensure_dirs().unwrap();
-        std::fs::copy(&bin, paths.core_dir().join(crate::xray_process::XRAY_EXE)).unwrap();
+        std::fs::copy(&bin, paths.core_dir().join(CoreKind::Xray.exe_name())).unwrap();
         let server = crate::uri::parse_link("trojan://pw@127.0.0.1:9#t").unwrap();
         let free = |_: ()| TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let settings = Settings { socks_port: free(()), http_port: free(()), set_system_proxy: false, ..Default::default() };
@@ -209,6 +242,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(port_free(settings.socks_port));
         assert!(!paths.runtime_dir().join("config.json").exists());
+
+        // Сервер, который Xray не умеет (TUIC), без sing-box — понятная ошибка.
+        let tuic = crate::uri::parse_link("tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@127.0.0.1:9#t").unwrap();
+        let err = connect(tuic, settings.clone(), paths.clone(), &go).err().unwrap();
+        assert!(err.contains("sing-box"), "{err}");
         let _ = std::fs::remove_dir_all(&boot);
     }
 }

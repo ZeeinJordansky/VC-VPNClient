@@ -1,0 +1,395 @@
+//! Пинг серверов: TCP-соединение или «реальная задержка» через ядро.
+//!
+//! Реальная задержка — время HTTP-запроса к `cp.cloudflare.com/generate_204`
+//! через сервер. Для этого ядро запускается один раз на группу серверов с
+//! отдельным SOCKS-портом на 127.0.0.1 для каждого сервера и после замера сразу
+//! останавливается. UDP-протоколы (Hysteria, TUIC, WireGuard) TCP-пингом не
+//! проверить, поэтому для них всегда используется реальная задержка.
+//!
+//! Потоки живут только во время пинга; в простое ничего не работает.
+
+use crate::core_process::{CoreBin, CoreProcess};
+use crate::cores::Choice;
+use crate::model::{CoreKind, PingMode, Server, Settings};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TEST_HOST: &str = "cp.cloudflare.com";
+const TEST_PORT: u16 = 80;
+/// Серверов на один запуск ядра.
+const BATCH: usize = 48;
+const WORKERS: usize = 8;
+const STACK: usize = 128 * 1024;
+
+pub type Callback = Arc<dyn Fn(String, Result<u32, String>) + Send + Sync>;
+
+/// HTTP-запрос через SOCKS5 на 127.0.0.1:`port`. Возвращает миллисекунды.
+pub fn http_via_socks(port: u16, timeout: Duration) -> Result<u32, String> {
+    let start = Instant::now();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|_| "ядро не отвечает".to_string())?;
+    s.set_read_timeout(Some(timeout)).ok();
+    s.set_write_timeout(Some(timeout)).ok();
+    let _ = s.set_nodelay(true);
+    let io = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "таймаут".to_string(),
+        _ => "нет ответа".to_string(),
+    };
+    s.write_all(&[5, 1, 0]).map_err(io)?;
+    let mut hello = [0u8; 2];
+    s.read_exact(&mut hello).map_err(io)?;
+    if hello != [5, 0] {
+        return Err("ошибка SOCKS".into());
+    }
+    let mut req = vec![5, 1, 0, 3, TEST_HOST.len() as u8];
+    req.extend_from_slice(TEST_HOST.as_bytes());
+    req.extend_from_slice(&TEST_PORT.to_be_bytes());
+    s.write_all(&req).map_err(io)?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).map_err(io)?;
+    if head[1] != 0 {
+        return Err("сервер не соединился".into());
+    }
+    let skip = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut len = [0u8; 1];
+            s.read_exact(&mut len).map_err(io)?;
+            len[0] as usize + 2
+        }
+        _ => return Err("ошибка SOCKS".into()),
+    };
+    let mut rest = vec![0u8; skip];
+    s.read_exact(&mut rest).map_err(io)?;
+    s.write_all(format!("GET /generate_204 HTTP/1.1\r\nHost: {TEST_HOST}\r\nUser-Agent: VC\r\nConnection: close\r\n\r\n").as_bytes())
+        .map_err(io)?;
+    let mut line = [0u8; 12];
+    s.read_exact(&mut line).map_err(io)?;
+    if !line.starts_with(b"HTTP/1.") {
+        return Err("сервер вернул не HTTP".into());
+    }
+    if start.elapsed() > timeout {
+        return Err("таймаут".into());
+    }
+    Ok((start.elapsed().as_millis().min(u32::MAX as u128) as u32).max(1))
+}
+
+fn free_ports(n: usize) -> Result<Vec<u16>, String> {
+    // Слушатели держим до конца выбора, чтобы порты не повторялись.
+    let listeners: Vec<TcpListener> =
+        (0..n).map(|_| TcpListener::bind("127.0.0.1:0")).collect::<Result<_, _>>().map_err(|e| format!("Нет свободных портов: {e}"))?;
+    listeners.iter().map(|l| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string())).collect()
+}
+
+fn wait_listening(port: u16, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(200)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Параллельно выполняет `job` для элементов очереди в небольшом пуле потоков.
+fn pool<T: Send + 'static>(items: Vec<T>, job: Arc<dyn Fn(T) + Send + Sync>) {
+    let queue = Arc::new(Mutex::new(VecDeque::from(items)));
+    let handles: Vec<_> = (0..WORKERS)
+        .filter_map(|i| {
+            let queue = Arc::clone(&queue);
+            let job = Arc::clone(&job);
+            std::thread::Builder::new()
+                .name(format!("vc-probe-{i}"))
+                .stack_size(STACK)
+                .spawn(move || {
+                    loop {
+                        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        let Some(item) = next else { break };
+                        job(item);
+                    }
+                })
+                .ok()
+        })
+        .collect();
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+/// Один запуск ядра для группы серверов.
+fn run_batch(bin: &CoreBin, servers: &[Server], dir: &Path, timeout: Duration, cb: &Callback) -> Result<(), String> {
+    let ports = free_ports(servers.len())?;
+    let items: Vec<(&Server, u16)> = servers.iter().zip(ports.iter().copied()).collect();
+    let config = crate::cores::build_probe(bin.kind, &items);
+    let tag = crate::model::new_id();
+    let cfg_path = dir.join(format!("probe-{tag}.{}", bin.kind.config_ext()));
+    let log_path = dir.join(format!("probe-{tag}.log"));
+    crate::storage::write_atomic(&cfg_path, config.as_bytes()).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
+    let cleanup = || {
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(log_path.with_extension("prev.log"));
+    };
+    let mut process = match CoreProcess::start(bin, &cfg_path, &log_path) {
+        Ok(p) => p,
+        Err(e) => {
+            cleanup();
+            return Err(e);
+        }
+    };
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let targets: Vec<(String, u16)> = servers.iter().zip(ports).map(|(s, p)| (s.id.clone(), p)).collect();
+    let cb2 = Arc::clone(cb);
+    pool(
+        targets,
+        Arc::new(move |(id, port): (String, u16)| {
+            let r = if wait_listening(port, ready_deadline) { http_via_socks(port, timeout) } else { Err("ядро не отвечает".into()) };
+            cb2(id, r);
+        }),
+    );
+    process.stop();
+    cleanup();
+    Ok(())
+}
+
+/// Реальная задержка для серверов одного ядра. Если ядро не приняло общую
+/// конфигурацию, серверы проверяются по одному — чтобы ошибка одного не
+/// портила результат остальных.
+pub fn real_delay(bin: &CoreBin, servers: Vec<Server>, dir: &Path, timeout: Duration, cb: &Callback) {
+    for chunk in servers.chunks(BATCH) {
+        if let Err(e) = run_batch(bin, chunk, dir, timeout, cb) {
+            if chunk.len() == 1 {
+                cb(chunk[0].id.clone(), Err(short(&e)));
+                continue;
+            }
+            for s in chunk {
+                if let Err(e) = run_batch(bin, std::slice::from_ref(s), dir, timeout, cb) {
+                    cb(s.id.clone(), Err(short(&e)));
+                }
+            }
+        }
+    }
+}
+
+fn short(e: &str) -> String {
+    let e = e.split(": ").last().unwrap_or(e);
+    e.chars().take(80).collect()
+}
+
+/// Пинг списка серверов. Выполняется в собственном потоке и сразу возвращает управление.
+pub fn ping_servers(servers: Vec<Server>, settings: Settings, core_dir: PathBuf, runtime_dir: PathBuf, cb: Callback) {
+    let spawned = std::thread::Builder::new().name("vc-ping".into()).stack_size(256 * 1024).spawn(move || {
+        let timeout = Duration::from_millis(settings.ping_timeout_ms.clamp(500, 30_000));
+        let mut tcp = Vec::new();
+        let mut by_core: HashMap<CoreKind, Vec<Server>> = HashMap::new();
+        for s in servers {
+            let real = settings.ping_mode == PingMode::Real || s.is_udp_based();
+            if !real {
+                tcp.push(s);
+                continue;
+            }
+            match crate::cores::choose_installed(&s, &settings, &core_dir) {
+                Choice::Use { core, .. } => by_core.entry(core).or_default().push(s),
+                Choice::Need(kind) => cb(s.id, Err(format!("нужно ядро {}", kind.label()))),
+                Choice::Unsupported(_) => cb(s.id, Err("не поддерживается".into())),
+            }
+        }
+        let tcp_cb = Arc::clone(&cb);
+        let tcp_targets: Vec<(String, String, u16)> = tcp.into_iter().map(|s| (s.id, s.address, s.port)).collect();
+        if !tcp_targets.is_empty() {
+            pool(tcp_targets, Arc::new(move |(id, host, port): (String, String, u16)| tcp_cb(id, crate::ping::tcp_ping(&host, port, timeout))));
+        }
+        let _ = std::fs::create_dir_all(&runtime_dir);
+        for (kind, list) in by_core {
+            match CoreBin::locate(kind, &core_dir) {
+                Some(bin) => real_delay(&bin, list, &runtime_dir, timeout, &cb),
+                None => list.into_iter().for_each(|s| cb(s.id, Err(format!("нужно ядро {}", kind.label())))),
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::error!("Не удалось запустить пинг: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Мини-SOCKS5 сервер, отвечающий `HTTP/1.1 204` на любой CONNECT.
+    fn fake_socks() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten().take(1) {
+                let mut b = [0u8; 3];
+                c.read_exact(&mut b).unwrap();
+                c.write_all(&[5, 0]).unwrap();
+                let mut h = [0u8; 5];
+                c.read_exact(&mut h).unwrap();
+                let mut rest = vec![0u8; h[4] as usize + 2];
+                c.read_exact(&mut rest).unwrap();
+                assert_eq!(&rest[..h[4] as usize], TEST_HOST.as_bytes());
+                c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+                let mut req = [0u8; 17];
+                c.read_exact(&mut req).unwrap();
+                assert!(req.starts_with(b"GET /generate_204"));
+                c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn socks_http_probe() {
+        let port = fake_socks();
+        assert!(http_via_socks(port, Duration::from_secs(3)).is_ok());
+        let closed = free_ports(1).unwrap()[0];
+        assert!(http_via_socks(closed, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn missing_core_reported() {
+        let dir = std::env::temp_dir().join(format!("vc-probe-{}", crate::model::new_id()));
+        let tuic = crate::uri::parse_link("tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@127.0.0.1:9#t").unwrap();
+        let id = tuic.id.clone();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        ping_servers(vec![tuic], Settings::default(), dir.join("core"), dir.join("rt"), Arc::new(move |id, r| tx.lock().unwrap().send((id, r)).unwrap()));
+        let (got, r) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, id);
+        assert_eq!(r.unwrap_err(), "нужно ядро sing-box");
+    }
+
+    /// Реальное ядро (`XRAY_TEST_BIN`/`SINGBOX_TEST_BIN`/`MIHOMO_TEST_BIN`) и
+    /// локальный SOCKS-«сервер»: задержка измеряется через ядро. Сеть не нужна —
+    /// ядро соединяется с нашим фейковым SOCKS5, который отвечает 204.
+    #[test]
+    fn real_core_probe_through_socks_server() {
+        for (var, kind) in [("XRAY_TEST_BIN", CoreKind::Xray), ("SINGBOX_TEST_BIN", CoreKind::SingBox), ("MIHOMO_TEST_BIN", CoreKind::Mihomo)] {
+            let Ok(path) = std::env::var(var) else { continue };
+            let bin = CoreBin { kind, path: PathBuf::from(path) };
+            let dir = std::env::temp_dir().join(format!("vc-probe-{}", crate::model::new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let up = fake_socks();
+            let ok = crate::uri::parse_link(&format!("socks5://127.0.0.1:{up}#ok")).unwrap();
+            let dead_port = free_ports(1).unwrap()[0];
+            let dead = crate::uri::parse_link(&format!("socks5://127.0.0.1:{dead_port}#dead")).unwrap();
+            let (ok_id, dead_id) = (ok.id.clone(), dead.id.clone());
+            let results = Arc::new(Mutex::new(HashMap::new()));
+            let r2 = Arc::clone(&results);
+            let cb: Callback = Arc::new(move |id, r| {
+                r2.lock().unwrap().insert(id, r);
+            });
+            real_delay(&bin, vec![ok, dead], &dir, Duration::from_secs(4), &cb);
+            let res = results.lock().unwrap();
+            assert!(res[&ok_id].is_ok(), "{kind:?}: {:?}", res[&ok_id]);
+            assert!(res[&dead_id].is_err(), "{kind:?}");
+            // Временные файлы удалены.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{kind:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Сквозная проверка протоколов: локальный сервер sing-box (TLS с
+    /// самоподписанным сертификатом) и клиент через каждое ядро, которое этот
+    /// протокол поддерживает. Запрос уходит в интернет: нужен `VC_TEST_NET=1`.
+    #[test]
+    fn e2e_protocols_against_local_server() {
+        let (Ok(sb), Ok(_)) = (std::env::var("SINGBOX_TEST_BIN"), std::env::var("VC_TEST_NET")) else { return };
+        let dir = std::env::temp_dir().join(format!("vc-e2e-{}", crate::model::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("c.pem"), dir.join("k.pem"));
+        let ok = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=test.local", "-addext", "subjectAltName=DNS:test.local"])
+            .arg("-keyout").arg(&key).arg("-out").arg(&cert)
+            .output().unwrap();
+        assert!(ok.status.success());
+        let der = std::process::Command::new("openssl").args(["x509", "-outform", "der", "-in"]).arg(&cert).output().unwrap().stdout;
+        let pin: String = sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(&der)).iter().map(|b| format!("{b:02x}")).collect();
+
+        const U: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let p = free_ports(10).unwrap();
+        let tls = |alpn: &[&str]| serde_json::json!({ "enabled": true, "alpn": alpn, "certificate_path": cert, "key_path": key });
+        let server = serde_json::json!({
+            "log": { "level": "error" },
+            "inbounds": [
+                { "type": "hysteria2", "listen": "127.0.0.1", "listen_port": p[0], "users": [{ "password": "pw" }], "obfs": { "type": "salamander", "password": "obfspass" }, "tls": tls(&["h3"]) },
+                { "type": "tuic", "listen": "127.0.0.1", "listen_port": p[1], "users": [{ "uuid": U, "password": "pw" }], "tls": tls(&["h3"]) },
+                { "type": "anytls", "listen": "127.0.0.1", "listen_port": p[2], "users": [{ "password": "pw" }], "tls": tls(&[]) },
+                { "type": "vless", "listen": "127.0.0.1", "listen_port": p[3], "users": [{ "uuid": U }], "tls": tls(&["h2"]), "transport": { "type": "http", "path": "/h2" } },
+                { "type": "vless", "listen": "127.0.0.1", "listen_port": p[4], "users": [{ "uuid": U }], "tls": tls(&["h3"]), "transport": { "type": "quic" } },
+                { "type": "trojan", "listen": "127.0.0.1", "listen_port": p[5], "users": [{ "password": "pw" }], "tls": tls(&[]), "transport": { "type": "ws", "path": "/ws" } },
+                { "type": "shadowsocks", "listen": "127.0.0.1", "listen_port": p[6], "method": "aes-256-gcm", "password": "pw" },
+                { "type": "hysteria", "listen": "127.0.0.1", "listen_port": p[7], "users": [{ "auth_str": "au" }], "up_mbps": 100, "down_mbps": 100, "obfs": "xo", "tls": tls(&["hysteria"]) },
+                { "type": "socks", "listen": "127.0.0.1", "listen_port": p[8], "users": [{ "username": "u", "password": "p" }] },
+                { "type": "naive", "listen": "127.0.0.1", "listen_port": p[9], "users": [{ "username": "u", "password": "p" }], "tls": tls(&[]) }
+            ],
+            "outbounds": [{ "type": "direct" }]
+        });
+        let srv_cfg = dir.join("server.json");
+        std::fs::write(&srv_cfg, server.to_string()).unwrap();
+        let mut srv = std::process::Command::new(&sb).args(["run", "-c"]).arg(&srv_cfg).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(srv.try_wait().unwrap().is_none(), "сервер sing-box не запустился");
+
+        let b64 = |t: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, t);
+        let links = vec![
+            format!("hysteria2://pw@127.0.0.1:{}?sni=test.local&insecure=1&obfs=salamander&obfs-password=obfspass#hy2", p[0]),
+            format!("hysteria2://pw@127.0.0.1:{}?sni=test.local&pinSHA256={pin}&obfs=salamander&obfs-password=obfspass#hy2-pin", p[0]),
+            format!("tuic://{U}:pw@127.0.0.1:{}?sni=test.local&allow_insecure=1&congestion_control=bbr#tuic", p[1]),
+            format!("anytls://pw@127.0.0.1:{}?sni=test.local&insecure=1#anytls", p[2]),
+            format!("vless://{U}@127.0.0.1:{}?type=h2&security=tls&sni=test.local&path=%2Fh2&allowInsecure=1#h2", p[3]),
+            format!("vless://{U}@127.0.0.1:{}?type=quic&security=tls&sni=test.local&allowInsecure=1#quic", p[4]),
+            format!("trojan://pw@127.0.0.1:{}?type=ws&path=%2Fws&sni=test.local&allowInsecure=1#trojan-ws", p[5]),
+            format!("trojan://pw@127.0.0.1:{}?type=ws&path=%2Fws&sni=test.local&pcs={pin}#trojan-ws-pin", p[5]),
+            format!("ss://{}@127.0.0.1:{}#ss", b64("aes-256-gcm:pw"), p[6]),
+            format!("hysteria://127.0.0.1:{}?auth=au&peer=test.local&insecure=1&upmbps=50&downmbps=50&obfsParam=xo#hy1", p[7]),
+            format!("socks5://u:p@127.0.0.1:{}#socks", p[8]),
+            // NaiveProxy (Cronet) не умеет отключать проверку сертификата, а
+            // самоподписанному он не доверяет: ожидаем понятный отказ, а не зависание.
+        ];
+        let mut cores = vec![(CoreKind::SingBox, PathBuf::from(&sb))];
+        for (var, kind) in [("XRAY_TEST_BIN", CoreKind::Xray), ("MIHOMO_TEST_BIN", CoreKind::Mihomo)] {
+            if let Ok(b) = std::env::var(var) {
+                cores.push((kind, PathBuf::from(b)));
+            }
+        }
+        let mut failures = Vec::new();
+        let mut passed = Vec::new();
+        for (kind, path) in &cores {
+            let bin = CoreBin { kind: *kind, path: path.clone() };
+            for link in &links {
+                let s = crate::uri::parse_link(link).unwrap_or_else(|e| panic!("{link}: {e}"));
+                if !matches!(crate::cores::support(*kind, &s), crate::cores::Support::Full) {
+                    continue;
+                }
+                let res = Arc::new(Mutex::new(None));
+                let r2 = Arc::clone(&res);
+                let cb: Callback = Arc::new(move |_, r| *r2.lock().unwrap() = Some(r));
+                real_delay(&bin, vec![s.clone()], &dir, Duration::from_secs(8), &cb);
+                match res.lock().unwrap().take() {
+                    Some(Ok(ms)) => passed.push(format!("{} {} {ms} мс", kind.label(), s.name)),
+                    other => failures.push(format!("{} {}: {other:?}", kind.label(), s.name)),
+                }
+            }
+        }
+        let naive = crate::uri::parse_link(&format!("naive+https://u:p@127.0.0.1:{}?sni=test.local#naive", p[9])).unwrap();
+        let res = Arc::new(Mutex::new(None));
+        let r2 = Arc::clone(&res);
+        let cb: Callback = Arc::new(move |_, r| *r2.lock().unwrap() = Some(r));
+        real_delay(&CoreBin { kind: CoreKind::SingBox, path: PathBuf::from(&sb) }, vec![naive], &dir, Duration::from_secs(8), &cb);
+        assert!(matches!(res.lock().unwrap().take(), Some(Err(_))), "naive с недоверенным сертификатом должен завершиться ошибкой");
+        let _ = srv.kill();
+        let _ = srv.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("успешно:\n  {}", passed.join("\n  "));
+        assert!(failures.is_empty(), "ошибки:\n{}", failures.join("\n"));
+    }
+}

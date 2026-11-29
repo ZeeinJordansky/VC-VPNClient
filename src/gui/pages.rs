@@ -5,7 +5,8 @@ use super::netmap;
 use super::theme::{self, Palette, strong};
 use super::widgets::{self, Icon, PowerState};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
-use vc::model::{LOG_LEVELS, Theme, VpnMode};
+use vc::cores::Choice;
+use vc::model::{CoreKind, LOG_LEVELS, PingMode, Theme, VpnMode};
 
 /// Действия, собранные во время отрисовки списков и применяемые после неё
 /// (чтобы не держать заимствование данных во время изменения).
@@ -214,10 +215,10 @@ impl VcApp {
             self.download_update(rel);
         }
 
-        if self.core_path.is_none() {
+        if let Some((kind, text)) = self.missing_core_notice() {
             notice(ui, p.warn, &mut |ui| {
-                ui.label(RichText::new("Ядро Xray не установлено. Оно нужно для подключения.").color(p.warn));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.core_install_button(ui, p));
+                ui.label(RichText::new(text.as_str()).color(p.warn));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.core_install_button(ui, p, kind));
             });
         }
         if self.settings.mode == VpnMode::Tun && !self.is_admin {
@@ -262,7 +263,7 @@ impl VcApp {
                 ui.label(RichText::new(format!("Время сеанса {}", widgets::uptime(s.uptime_secs()))).color(p.muted).monospace());
             }
             _ => {
-                ui.label(RichText::new(if state == PowerState::Busy { "Запуск ядра Xray" } else { "Нажмите кнопку, чтобы подключиться" }).color(p.muted));
+                ui.label(RichText::new(if state == PowerState::Busy { "Запуск ядра" } else { "Нажмите кнопку, чтобы подключиться" }).color(p.muted));
             }
         }
         ui.add_space(14.0);
@@ -369,6 +370,10 @@ impl VcApp {
                         }
                     }
                     if let Conn::Connected(s) = &self.conn {
+                        key(ui, "Ядро");
+                        let ver = self.core(s.core).version.clone().map(|v| format!(" {v}")).unwrap_or_default();
+                        val(ui, &format!("{}{ver}", s.core.label()), p.text);
+                        ui.end_row();
                         key(ui, "Подключение");
                         let t = match s.mode {
                             VpnMode::Proxy => format!(
@@ -454,7 +459,7 @@ impl VcApp {
     // ---------------- Серверы ----------------
 
     fn page_servers(&mut self, ui: &mut Ui, p: &Palette) {
-        widgets::page_header(ui, p, "Серверы", "Ссылки vless://, vmess://, trojan://, ss:// — по одной или списком. Ctrl+V вставляет из буфера.");
+        widgets::page_header(ui, p, "Серверы", "Ссылки vless, vmess, trojan, ss, hysteria2, tuic, wireguard и др. Ctrl+V вставляет из буфера.");
         ui.horizontal(|ui| {
             if widgets::primary_button(ui, p, "Вставить из буфера").clicked() {
                 self.paste_from_clipboard();
@@ -692,7 +697,7 @@ impl VcApp {
         widgets::page_header(ui, p, "Журнал", &format!("Файлы журнала: {}", self.paths.logs_dir().display()));
         ui.horizontal(|ui| {
             let mut kind = self.log_kind;
-            if widgets::segmented(ui, p, &mut kind, &[(LogKind::App, "Приложение"), (LogKind::Xray, "Xray")], true) {
+            if widgets::segmented(ui, p, &mut kind, &[(LogKind::App, "Приложение"), (LogKind::Xray, "Ядро")], true) {
                 self.log_kind = kind;
             }
             ui.add_space(8.0);
@@ -731,7 +736,7 @@ impl VcApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             widgets::section_label(ui, p, "Хранение данных");
             widgets::card(ui, p, |ui| {
-                ui.label(RichText::new("Здесь хранятся настройки, серверы, подписки, журналы ошибок и ядро Xray.").color(p.muted));
+                ui.label(RichText::new("Здесь хранятся настройки, серверы, подписки, журналы ошибок и ядра.").color(p.muted));
                 ui.add_space(4.0);
                 ui.label(RichText::new(self.paths.data_dir.display().to_string()).monospace().color(p.text));
                 ui.add_space(6.0);
@@ -747,21 +752,8 @@ impl VcApp {
             });
             ui.add_space(12.0);
 
-            widgets::section_label(ui, p, "Ядро Xray");
-            widgets::card(ui, p, |ui| {
-                match (&self.core_path, &self.core_version) {
-                    (Some(path), v) => {
-                        ui.label(RichText::new(format!("Версия: {}", v.as_deref().unwrap_or("определяется…"))).color(p.text));
-                        ui.label(RichText::new(path.display().to_string()).monospace().size(12.0).color(p.muted));
-                    }
-                    (None, _) => {
-                        ui.label(RichText::new("Не установлено").color(p.warn));
-                    }
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| self.core_install_button(ui, p));
-                ui.label(RichText::new("Загрузка с github.com/XTLS/Xray-core (последний релиз), с проверкой SHA-256.").size(12.0).color(p.muted));
-            });
+            widgets::section_label(ui, p, "Ядро");
+            widgets::card(ui, p, |ui| self.settings_cores(ui, p));
             ui.add_space(12.0);
 
             widgets::section_label(ui, p, "Автообновление");
@@ -798,10 +790,23 @@ impl VcApp {
                         }
                     });
                     ui.end_row();
+                    ui.label("Пинг");
+                    ui.vertical(|ui| {
+                        let mut mode = self.settings.ping_mode;
+                        if widgets::segmented(ui, p, &mut mode, &[(PingMode::Tcp, "TCP"), (PingMode::Real, "Реальная задержка")], true) {
+                            self.settings.ping_mode = mode;
+                        }
+                        let hint = match mode {
+                            PingMode::Tcp => "Время соединения с сервером. Для Hysteria, TUIC и WireGuard — всегда реальная задержка.",
+                            PingMode::Real => "HTTP-запрос через каждый сервер (ядро запускается на время проверки).",
+                        };
+                        ui.label(RichText::new(hint).size(12.0).color(p.muted));
+                    });
+                    ui.end_row();
                     ui.label("Таймаут пинга");
                     ui.add(egui::Slider::new(&mut self.settings.ping_timeout_ms, 500..=10_000).suffix(" мс").step_by(100.0));
                     ui.end_row();
-                    ui.label("Уровень журнала Xray");
+                    ui.label("Уровень журнала ядра");
                     egui::ComboBox::from_id_salt("vc-loglevel").selected_text(self.settings.xray_log_level.clone()).show_ui(ui, |ui| {
                         for l in LOG_LEVELS {
                             ui.selectable_value(&mut self.settings.xray_log_level, l.to_string(), l);
@@ -835,22 +840,22 @@ impl VcApp {
 
             widgets::section_label(ui, p, "Процессы ядра");
             widgets::card(ui, p, |ui| {
-                ui.label(RichText::new("Если VPN вылетел, а xray.exe остался работать и держит порты, его можно завершить здесь. Заодно возвращается системный прокси.").color(p.muted));
+                ui.label(RichText::new("Если VPN вылетел, а ядро (xray.exe, sing-box.exe или mihomo.exe) осталось работать и держит порты, его можно завершить здесь. Заодно возвращается системный прокси.").color(p.muted));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let enabled = !self.killing_xray && !self.is_busy();
-                    if ui.add_enabled(enabled, egui::Button::new("Завершить xray.exe")).on_hover_text("Только процессы из папок ядра VC. Если VPN включён, он будет отключён.").clicked() {
-                        self.kill_xray(false, false);
+                    let enabled = !self.killing_cores && !self.is_busy();
+                    if ui.add_enabled(enabled, egui::Button::new("Завершить процессы ядра")).on_hover_text("Только процессы из папок ядер VC. Если VPN включён, он будет отключён.").clicked() {
+                        self.kill_cores(false, false);
                     }
-                    if ui.add_enabled(enabled, egui::Button::new("Все процессы xray.exe…")).on_hover_text("Включая xray других программ").clicked() {
-                        self.dialog = Dialog::ConfirmKillAllXray;
+                    if ui.add_enabled(enabled, egui::Button::new("Все процессы ядер…")).on_hover_text("Включая xray, sing-box и mihomo других программ").clicked() {
+                        self.dialog = Dialog::ConfirmKillAllCores;
                     }
-                    if self.killing_xray {
+                    if self.killing_cores {
                         ui.add(egui::Spinner::new().size(16.0).color(p.accent));
                     }
                 });
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.settings.kill_stale_xray, "Автоматически завершать оставшийся xray.exe VC при запуске");
+                ui.checkbox(&mut self.settings.kill_stale_xray, "Автоматически завершать оставшиеся ядра VC при запуске");
             });
             ui.add_space(12.0);
 
@@ -872,7 +877,7 @@ impl VcApp {
                     }
                     ui.vertical(|ui| {
                         ui.label(RichText::new(format!("VC — VPNClient {}", env!("CARGO_PKG_VERSION"))).font(strong(15.0)));
-                        ui.label(RichText::new("Клиент для Windows на Rust. Подключение выполняет ядро Xray-core (MPL-2.0).").color(p.muted).size(12.5));
+                        ui.label(RichText::new("Клиент для Windows на Rust. Подключение выполняют ядра Xray-core, sing-box или mihomo.").color(p.muted).size(12.5));
                         ui.label(RichText::new(if self.is_admin { "Запущено с правами администратора" } else { "Запущено без прав администратора" }).color(p.muted).size(12.5));
                     });
                 });
@@ -956,8 +961,66 @@ impl VcApp {
         }
     }
 
-    fn core_install_button(&mut self, ui: &mut Ui, p: &Palette) {
-        if let Some(pr) = self.core_progress.clone() {
+    /// Баннер на главной: для выбранного сервера не хватает ядра.
+    fn missing_core_notice(&self) -> Option<(CoreKind, String)> {
+        if let Some(kind) = self.need_core
+            && self.core(kind).path.is_none()
+        {
+            return Some((kind, format!("Для этого сервера нужно ядро {}.", kind.label())));
+        }
+        match self.profiles.selected_server() {
+            Some(server) => match vc::cores::choose(server, &self.settings, &|k| self.core(k).path.is_some()) {
+                Choice::Need(kind) => Some((kind, format!("Для сервера «{}» нужно ядро {}.", short_name(&server.name), kind.label()))),
+                _ => None,
+            },
+            None if self.cores.iter().all(|c| c.path.is_none()) => {
+                Some((self.settings.core, format!("Ядро {} не установлено. Оно нужно для подключения.", self.settings.core.label())))
+            }
+            None => None,
+        }
+    }
+
+    fn settings_cores(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.label(RichText::new("Через какое ядро подключаться").color(p.text));
+        ui.add_space(4.0);
+        let mut core = self.settings.core;
+        let options: Vec<(CoreKind, &str)> = CoreKind::ALL.iter().map(|k| (*k, k.label())).collect();
+        if widgets::segmented(ui, p, &mut core, &options, true) {
+            self.settings.core = core;
+        }
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.settings.core_fallback, "Автовыбор ядра, если выбранное не поддерживает сервер");
+        ui.label(
+            RichText::new("Например, TUIC, AnyTLS и транспорты h2/QUIC работают через sing-box, ShadowsocksR — через mihomo.")
+                .size(12.0)
+                .color(p.muted),
+        );
+        ui.add_space(10.0);
+        egui::Grid::new("vc-cores-grid").num_columns(3).spacing([18.0, 10.0]).show(ui, |ui| {
+            for kind in CoreKind::ALL {
+                ui.label(RichText::new(kind.label()).font(strong(13.5)).color(p.text));
+                let info = self.core(kind);
+                match (&info.path, &info.version) {
+                    (Some(_), v) => {
+                        ui.label(RichText::new(v.clone().map(|v| format!("версия {v}")).unwrap_or_else(|| "установлено".into())).color(p.muted))
+                    }
+                    (None, _) => ui.label(RichText::new("не установлено").color(p.muted)),
+                }
+                .on_hover_text(info.path.as_ref().map(|x| x.display().to_string()).unwrap_or_default());
+                ui.horizontal(|ui| self.core_install_button(ui, p, kind));
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Ядра скачиваются по кнопке из официальных релизов на GitHub (XTLS/Xray-core — MPL-2.0, SagerNet/sing-box — GPL-3.0, MetaCubeX/mihomo — MIT) с проверкой SHA-256. В состав VC они не входят.")
+                .size(12.0)
+                .color(p.muted),
+        );
+    }
+
+    fn core_install_button(&mut self, ui: &mut Ui, p: &Palette, kind: CoreKind) {
+        if let Some(pr) = self.core(kind).progress.clone() {
             ui.add(egui::Spinner::new().size(16.0).color(p.accent));
             let done = pr.downloaded.load(std::sync::atomic::Ordering::Relaxed);
             let text = match pr.fraction() {
@@ -966,9 +1029,16 @@ impl VcApp {
             };
             ui.label(RichText::new(text).color(p.muted));
         } else {
-            let label = if self.core_path.is_some() { "Обновить ядро" } else { "Скачать ядро Xray" };
-            if ui.add_enabled(matches!(self.conn, Conn::Idle), egui::Button::new(label)).on_disabled_hover_text("Сначала отключите VPN").clicked() {
-                self.install_core();
+            let installed = self.core(kind).path.is_some();
+            let label = if installed { "Обновить".to_string() } else { format!("Скачать {}", kind.label()) };
+            let in_use = matches!(&self.conn, Conn::Connected(s) if s.core == kind) || self.is_busy();
+            let other_loading = self.cores.iter().any(|c| c.progress.is_some());
+            if ui
+                .add_enabled(!in_use && !other_loading, egui::Button::new(label))
+                .on_disabled_hover_text(if in_use { "Ядро сейчас используется — отключите VPN" } else { "Идёт загрузка другого ядра" })
+                .clicked()
+            {
+                self.install_core(kind);
             }
         }
     }
@@ -1109,11 +1179,11 @@ impl VcApp {
                     },
                 }
             }
-            Dialog::ConfirmKillAllXray => {
-                let text = "Будут завершены все процессы xray.exe на компьютере, в том числе запущенные другими VPN-клиентами. Если VPN в VC включён, он отключится.";
-                match confirm_with(ctx, frame, p, "vc-kill-all", "Завершить все процессы xray.exe?", text, "Завершить") {
+            Dialog::ConfirmKillAllCores => {
+                let text = "Будут завершены все процессы xray.exe, sing-box.exe и mihomo.exe на компьютере, в том числе запущенные другими VPN-клиентами. Если VPN в VC включён, он отключится.";
+                match confirm_with(ctx, frame, p, "vc-kill-all", "Завершить все процессы ядер?", text, "Завершить") {
                     Some(true) => {
-                        self.kill_xray(true, false);
+                        self.kill_cores(true, false);
                         keep = false;
                     }
                     Some(false) => keep = false,
@@ -1290,4 +1360,9 @@ fn truncate(ui: &Ui, text: &str, font: egui::FontId, color: Color32, max_w: f32)
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font, color));
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
     ui.painter().layout_job(job)
+}
+
+/// Имя сервера для баннера: не длиннее 32 символов.
+fn short_name(name: &str) -> String {
+    if name.chars().count() > 32 { format!("{}…", name.chars().take(31).collect::<String>()) } else { name.to_string() }
 }

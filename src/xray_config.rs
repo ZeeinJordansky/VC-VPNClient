@@ -39,7 +39,7 @@ pub struct BuildOptions {
 /// Предупреждения, которые стоит показать пользователю (параметр ссылки проигнорирован и т.п.).
 pub fn compatibility_notes(server: &Server) -> Vec<String> {
     let mut notes = Vec::new();
-    if server.share_link.contains("allowInsecure=1") || server.share_link.contains("insecure=1") {
+    if server.opts.insecure && server.transport.pinned_cert_sha256.is_empty() {
         notes.push("Параметр allowInsecure удалён в xray v26 и проигнорирован; при ошибке TLS попросите у провайдера ссылку с pcs/vcn.".into());
     }
     notes
@@ -89,7 +89,7 @@ pub fn build(server: &Server, opts: &BuildOptions) -> Value {
         rules.push(json!({ "type": "field", "ip": PRIVATE_CIDRS, "outboundTag": "direct" }));
     }
 
-    let mut outbounds = vec![proxy_outbound(server, opts.resolved_ip)];
+    let mut outbounds = vec![outbound(server, "proxy", opts.resolved_ip)];
     outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
     outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
     if opts.mode == VpnMode::Tun {
@@ -108,42 +108,123 @@ pub fn build(server: &Server, opts: &BuildOptions) -> Value {
     cfg
 }
 
-fn proxy_outbound(server: &Server, resolved_ip: Option<IpAddr>) -> Value {
-    let address = resolved_ip.map(|ip| ip.to_string()).unwrap_or_else(|| server.address.clone());
-    // Если адрес заменён на IP, исходное доменное имя нужно сохранить для SNI/Host.
-    let original_domain = if resolved_ip.is_some() && server.address.parse::<IpAddr>().is_err() {
-        Some(server.address.as_str())
-    } else {
-        None
-    };
+/// Если адрес сервера заменён на IP (режим TUN), исходный домен нужен для SNI/Host.
+pub fn original_domain(server: &Server, resolved_ip: Option<IpAddr>) -> Option<&str> {
+    (resolved_ip.is_some() && server.address.parse::<IpAddr>().is_err()).then_some(server.address.as_str())
+}
 
-    let settings = match server.protocol {
+pub fn target_address(server: &Server, resolved_ip: Option<IpAddr>) -> String {
+    resolved_ip.map(|ip| ip.to_string()).unwrap_or_else(|| server.address.clone())
+}
+
+pub fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// Исходящее соединение xray для сервера с заданным тегом.
+pub fn outbound(server: &Server, tag: &str, resolved_ip: Option<IpAddr>) -> Value {
+    let address = target_address(server, resolved_ip);
+    let original_domain = original_domain(server, resolved_ip);
+    let o = &server.opts;
+
+    let (protocol, settings) = match server.protocol {
         Protocol::Vless => {
             let mut user = json!({ "id": server.secret, "encryption": if server.method.is_empty() { "none" } else { server.method.as_str() } });
             if !server.flow.is_empty() {
                 user["flow"] = json!(server.flow);
             }
-            json!({ "vnext": [{ "address": address, "port": server.port, "users": [user] }] })
+            ("vless", json!({ "vnext": [{ "address": address, "port": server.port, "users": [user] }] }))
         }
         Protocol::Vmess => {
             let sec = if server.method.is_empty() { "auto" } else { server.method.as_str() };
-            json!({ "vnext": [{ "address": address, "port": server.port, "users": [{ "id": server.secret, "security": sec }] }] })
+            ("vmess", json!({ "vnext": [{ "address": address, "port": server.port, "users": [{ "id": server.secret, "security": sec }] }] }))
         }
-        Protocol::Trojan => json!({ "servers": [{ "address": address, "port": server.port, "password": server.secret }] }),
-        Protocol::Shadowsocks => json!({ "servers": [{ "address": address, "port": server.port, "method": server.method, "password": server.secret }] }),
-    };
-
-    let protocol = match server.protocol {
-        Protocol::Vless => "vless",
-        Protocol::Vmess => "vmess",
-        Protocol::Trojan => "trojan",
-        Protocol::Shadowsocks => "shadowsocks",
+        Protocol::Trojan => ("trojan", json!({ "servers": [{ "address": address, "port": server.port, "password": server.secret }] })),
+        Protocol::Shadowsocks => (
+            "shadowsocks",
+            json!({ "servers": [{ "address": address, "port": server.port, "method": server.method, "password": server.secret }] }),
+        ),
+        Protocol::Socks => {
+            let mut st = json!({ "address": address, "port": server.port });
+            if !o.username.is_empty() || !server.secret.is_empty() {
+                st["user"] = json!(o.username);
+                st["pass"] = json!(server.secret);
+            }
+            ("socks", st)
+        }
+        Protocol::WireGuard => {
+            let mut peer = json!({
+                "endpoint": host_port(&address, server.port),
+                "publicKey": o.peer_public_key,
+                "allowedIPs": ["0.0.0.0/0", "::/0"]
+            });
+            if !o.preshared_key.is_empty() {
+                peer["preSharedKey"] = json!(o.preshared_key);
+            }
+            let mut st = json!({ "secretKey": server.secret, "address": o.local_address, "peers": [peer] });
+            if o.mtu != 0 {
+                st["mtu"] = json!(o.mtu);
+            }
+            if o.reserved.len() == 3 {
+                st["reserved"] = json!(o.reserved);
+            }
+            // У WireGuard свой UDP-транспорт: streamSettings не нужны.
+            return json!({ "tag": tag, "protocol": "wireguard", "settings": st });
+        }
+        Protocol::Hysteria2 => {
+            let settings = json!({ "version": 2, "address": address, "port": server.port });
+            let mut ss = Map::new();
+            ss.insert("network".into(), json!("hysteria"));
+            ss.insert("security".into(), json!("tls"));
+            ss.insert("tlsSettings".into(), tls_settings(server, original_domain));
+            ss.insert("hysteriaSettings".into(), json!({ "version": 2, "auth": server.secret }));
+            if o.obfs == "salamander" {
+                ss.insert("finalmask".into(), json!({ "udp": [{ "type": "salamander", "settings": { "password": o.obfs_password } }] }));
+            }
+            return json!({ "tag": tag, "protocol": "hysteria", "settings": settings, "streamSettings": Value::Object(ss) });
+        }
+        // Остальные протоколы обслуживают другие ядра (см. cores::support). На случай
+        // ошибки в матрице — blackhole, а не freedom: трафик не должен пойти мимо VPN.
+        _ => ("blackhole", json!({})),
     };
     json!({
-        "tag": "proxy",
+        "tag": tag,
         "protocol": protocol,
         "settings": settings,
         "streamSettings": stream_settings(server, original_domain),
+    })
+}
+
+fn tls_settings(server: &Server, original_domain: Option<&str>) -> Value {
+    let t = &server.transport;
+    let sni = if t.sni.is_empty() { original_domain.unwrap_or("") } else { t.sni.as_str() };
+    let mut tls = Map::new();
+    non_empty(&mut tls, "serverName", sni);
+    non_empty(&mut tls, "fingerprint", &t.fingerprint);
+    if !t.alpn.is_empty() {
+        tls.insert("alpn".into(), json!(t.alpn));
+    }
+    non_empty(&mut tls, "pinnedPeerCertSha256", &t.pinned_cert_sha256);
+    non_empty(&mut tls, "verifyPeerCertByName", &t.verify_cert_by_name);
+    Value::Object(tls)
+}
+
+/// Конфигурация для замера реальной задержки: на каждый сервер свой SOCKS-вход
+/// на 127.0.0.1, связанный правилом маршрутизации со своим выходом.
+pub fn build_probe(items: &[(&Server, u16)]) -> Value {
+    let mut inbounds = Vec::new();
+    let mut outbounds = Vec::new();
+    let mut rules = Vec::new();
+    for (i, (server, port)) in items.iter().enumerate() {
+        inbounds.push(json!({ "tag": format!("in{i}"), "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": { "udp": false, "auth": "noauth" } }));
+        outbounds.push(outbound(server, &format!("out{i}"), None));
+        rules.push(json!({ "type": "field", "inboundTag": [format!("in{i}")], "outboundTag": format!("out{i}") }));
+    }
+    json!({
+        "log": { "loglevel": "none", "access": "none" },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": { "domainStrategy": "AsIs", "rules": rules }
     })
 }
 
@@ -165,15 +246,7 @@ fn stream_settings(server: &Server, original_domain: Option<&str>) -> Value {
 
     match t.security.as_str() {
         "tls" => {
-            let mut tls = Map::new();
-            non_empty(&mut tls, "serverName", sni);
-            non_empty(&mut tls, "fingerprint", &t.fingerprint);
-            if !t.alpn.is_empty() {
-                tls.insert("alpn".into(), json!(t.alpn));
-            }
-            non_empty(&mut tls, "pinnedPeerCertSha256", &t.pinned_cert_sha256);
-            non_empty(&mut tls, "verifyPeerCertByName", &t.verify_cert_by_name);
-            ss.insert("tlsSettings".into(), Value::Object(tls));
+            ss.insert("tlsSettings".into(), tls_settings(server, original_domain));
         }
         "reality" => {
             let mut r = Map::new();
@@ -245,6 +318,7 @@ mod tests {
     use crate::uri::parse_link;
 
     const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const WG: &str = "cH8Ff5lLXhl9VtHx6SPBxPCpkoe5yBdrzGJvjwwsuEY%3D";
 
     fn opts(mode: VpnMode, ip: Option<IpAddr>) -> BuildOptions {
         BuildOptions { mode, socks_port: 10808, http_port: 10809, bypass_lan: true, log_level: "warning".into(), tun_dns: "1.1.1.1".into(), resolved_ip: ip }
@@ -260,12 +334,18 @@ mod tests {
             "ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@1.2.3.4:443#s".to_string(),
             format!("vmess://{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!(r#"{{"add":"example.com","port":"80","id":"{UUID}","net":"tcp","type":"http","host":"a.com,b.com","path":"/"}}"#))),
             format!("vmess://{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!(r#"{{"add":"example.com","port":"80","id":"{UUID}","net":"kcp","type":"wechat-video","seed":"abc"}}"#))),
+            "socks5://user:pass@1.2.3.4:1080#s".to_string(),
+            "socks5://1.2.3.4:1080#s".to_string(),
+            format!("wireguard://{WG}@162.159.192.1:2408?publickey={WG}&address=172.16.0.2/32,fd01::2/128&reserved=1,2,3&mtu=1280#w"),
+            "hysteria2://pw@example.com:443?sni=real.com&obfs=salamander&obfs-password=ob&pinSHA256=1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d#h".to_string(),
+            "hy2://pw@example.com:443#h".to_string(),
         ]
     }
 
     #[test]
     fn allow_insecure_never_emitted() {
         let s = parse_link(&sample_links()[3]).unwrap();
+        assert!(s.opts.insecure);
         let cfg = build(&s, &opts(VpnMode::Proxy, None)).to_string();
         assert!(!cfg.contains("allowInsecure"));
         assert_eq!(compatibility_notes(&s).len(), 1);
@@ -311,6 +391,14 @@ mod tests {
                 assert!(text.contains("Configuration OK"), "link {i} {mode:?}: {text}");
             }
         }
+        // Конфигурация для замера задержки — все серверы разом.
+        let servers: Vec<Server> = sample_links().iter().map(|l| parse_link(l).unwrap()).collect();
+        let items: Vec<(&Server, u16)> = servers.iter().enumerate().map(|(i, s)| (s, 20000 + i as u16)).collect();
+        let path = dir.join("probe.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&build_probe(&items)).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin).args(["run", "-test", "-c"]).arg(&path).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("Configuration OK"), "probe: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

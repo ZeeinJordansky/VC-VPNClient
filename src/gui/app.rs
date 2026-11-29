@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use vc::connect::Session;
-use vc::core_update::Progress;
+use vc::core_install::Progress;
 use vc::geoip::IpInfo;
-use vc::model::{Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
+use vc::cores::Choice;
+use vc::model::{CoreKind, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
 use vc::procs::KillReport;
 use vc::self_update::Release;
 use vc::storage::Paths;
@@ -43,13 +44,21 @@ pub enum Event {
     Ping(String, Result<u32, String>),
     Connected(Result<Session, String>),
     Subscription(String, Result<FetchResult, String>),
-    CoreInstalled(Result<String, String>),
-    CoreVersion(Option<String>),
+    CoreInstalled(CoreKind, Result<String, String>),
+    CoreVersion(CoreKind, Option<String>),
     /// `via_vpn`, номер сеанса IP-запроса (устаревшие ответы отбрасываются), результат.
     Ip { via_vpn: bool, token: u64, result: Result<IpInfo, String> },
     UpdateChecked { manual: bool, result: Result<Option<Release>, String> },
     UpdateDownloaded(Release, Result<PathBuf, String>),
-    XrayKilled { auto: bool, result: Result<KillReport, String> },
+    CoresKilled { auto: bool, result: Result<KillReport, String> },
+}
+
+/// Сведения об установленном ядре.
+#[derive(Default)]
+pub struct CoreInfo {
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub progress: Option<Arc<Progress>>,
 }
 
 /// Состояние обновления самого клиента.
@@ -109,7 +118,7 @@ pub enum Dialog {
     EditServer { id: String, name: String, link: String, error: Option<String> },
     ConfirmDeleteServer(String),
     ConfirmDeleteSubscription(String),
-    ConfirmKillAllXray,
+    ConfirmKillAllCores,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,9 +158,10 @@ pub struct VcApp {
     pub server_filter: String,
     pub source_filter: Option<Option<String>>,
     pub sort_by_ping: bool,
-    pub core_version: Option<String>,
-    pub core_path: Option<PathBuf>,
-    pub core_progress: Option<Arc<Progress>>,
+    /// Xray, sing-box, mihomo — в порядке `CoreKind::ALL`.
+    pub cores: [CoreInfo; 3],
+    /// Ядро, которого не хватило для подключения, — баннер с кнопкой загрузки.
+    pub need_core: Option<CoreKind>,
     pub log_kind: LogKind,
     pub log_text: String,
     pub log_loaded_for: Option<LogKind>,
@@ -167,7 +177,7 @@ pub struct VcApp {
     auto_subs: HashSet<String>,
     next_auto_eval: Instant,
     startup_tasks_done: bool,
-    pub killing_xray: bool,
+    pub killing_cores: bool,
     notifier: Notifier,
     rx: Receiver<Event>,
 }
@@ -199,9 +209,8 @@ impl VcApp {
             server_filter: String::new(),
             source_filter: None,
             sort_by_ping: false,
-            core_version: None,
-            core_path: None,
-            core_progress: None,
+            cores: Default::default(),
+            need_core: None,
             log_kind: LogKind::App,
             log_text: String::new(),
             log_loaded_for: None,
@@ -215,7 +224,7 @@ impl VcApp {
             auto_subs: HashSet::new(),
             next_auto_eval: Instant::now() + AUTO_START_DELAY,
             startup_tasks_done: false,
-            killing_xray: false,
+            killing_cores: false,
             notifier,
             rx,
             paths,
@@ -230,17 +239,17 @@ impl VcApp {
             Err(e) => log::error!("Не удалось восстановить прокси: {e}"),
         }
         // Конфигурация прошлого сеанса содержит ключи сервера — удаляем остатки после сбоя.
-        let _ = std::fs::remove_file(app.paths.runtime_dir().join("config.json"));
+        vc::connect::remove_runtime_leftovers(&app.paths.runtime_dir());
         app.refresh_core_info();
         log::info!("VC {} запущен, данные: {}", env!("CARGO_PKG_VERSION"), app.paths.data_dir.display());
         if app.settings.kill_stale_xray {
             // Синхронно и до возможного автоподключения ниже: фоновая версия
             // могла бы завершить уже новое ядро. Операция занимает миллисекунды.
-            let dirs = vc::xray_process::core_dirs(&app.paths.core_dir());
-            match vc::procs::kill_xray(&dirs, false, &[]) {
-                Ok(r) if r.killed > 0 => app.toast(format!("Завершён оставшийся процесс xray (без VC): {}", r.killed), ToastKind::Info),
+            let dirs = vc::cores::own_dirs(&app.paths.core_dir());
+            match vc::procs::kill_cores(&dirs, false, &[]) {
+                Ok(r) if r.killed > 0 => app.toast(format!("Завершено оставшихся без VC процессов ядра: {}", r.killed), ToastKind::Info),
                 Ok(_) => {}
-                Err(e) => log::warn!("Проверка оставшихся процессов xray: {e}"),
+                Err(e) => log::warn!("Проверка оставшихся процессов ядра: {e}"),
             }
         }
         if app.settings.show_ip_info {
@@ -315,8 +324,8 @@ impl VcApp {
         if !matches!(self.conn, Conn::Idle) {
             return;
         }
-        if self.killing_xray {
-            self.toast("Подождите: завершаются процессы xray", ToastKind::Info);
+        if self.killing_cores {
+            self.toast("Подождите: завершаются процессы ядра", ToastKind::Info);
             return;
         }
         let Some(server) = self.profiles.selected_server().cloned() else {
@@ -324,10 +333,16 @@ impl VcApp {
             self.page = Page::Servers;
             return;
         };
-        if self.core_path.is_none() {
-            self.refresh_core_info();
-            if self.core_path.is_none() {
-                self.toast("Сначала скачайте ядро Xray (кнопка на этой странице или в «Настройках»)", ToastKind::Error);
+        match vc::cores::choose_installed(&server, &self.settings, &self.paths.core_dir()) {
+            Choice::Use { .. } => self.need_core = None,
+            Choice::Need(kind) => {
+                self.need_core = Some(kind);
+                self.toast(format!("Для этого сервера нужно ядро {} — скачайте его кнопкой на главной", kind.label()), ToastKind::Error);
+                return;
+            }
+            Choice::Unsupported(reason) => {
+                self.need_core = None;
+                self.last_error = Some(reason);
                 return;
             }
         }
@@ -553,21 +568,32 @@ impl VcApp {
     }
 
     pub fn ping_servers(&mut self, ids: Vec<String>) {
-        let targets: Vec<(String, String, u16)> = ids
+        // Пока ядро скачивается и заменяется, временные ядра замера не запускаем.
+        if self.cores.iter().any(|c| c.progress.is_some()) {
+            self.toast("Дождитесь окончания загрузки ядра", ToastKind::Info);
+            return;
+        }
+        let servers: Vec<Server> = ids
             .into_iter()
             .filter(|id| self.pings.get(id) != Some(&PingState::Pending))
-            .filter_map(|id| self.profiles.server(&id).map(|s| (id.clone(), s.address.clone(), s.port)))
+            .filter_map(|id| self.profiles.server(&id).cloned())
             .collect();
-        for (id, _, _) in &targets {
-            self.pings.insert(id.clone(), PingState::Pending);
+        if servers.is_empty() {
+            return;
+        }
+        for s in &servers {
+            self.pings.insert(s.id.clone(), PingState::Pending);
         }
         let n = self.notifier();
-        let timeout = Duration::from_millis(self.settings.ping_timeout_ms);
-        // Сам пул потоков создаётся отдельным коротким потоком, чтобы не задерживать UI на DNS.
-        spawn("vc-ping-pool", move || {
-            let n2 = n.clone();
-            vc::ping::ping_many(targets, timeout, move |id, r| n2.send(Event::Ping(id, r)));
-        });
+        // TCP-пинг или реальная задержка через ядро — решает модуль probe; он сам
+        // запускает короткоживущие потоки и останавливает временное ядро.
+        vc::probe::ping_servers(
+            servers,
+            self.settings.clone(),
+            self.paths.core_dir(),
+            self.paths.runtime_dir(),
+            Arc::new(move |id, r| n.send(Event::Ping(id, r))),
+        );
     }
 
     pub fn ping_all(&mut self) {
@@ -577,26 +603,59 @@ impl VcApp {
 
     // ---------- Ядро ----------
 
+    pub fn core(&self, kind: CoreKind) -> &CoreInfo {
+        &self.cores[kind as usize]
+    }
+
     pub fn refresh_core_info(&mut self) {
-        self.core_path = vc::xray_process::locate(&self.paths.core_dir());
-        if let Some(path) = self.core_path.clone() {
+        let dir = self.paths.core_dir();
+        let mut found = Vec::new();
+        for kind in CoreKind::ALL {
+            let bin = vc::core_process::CoreBin::locate(kind, &dir);
+            let info = &mut self.cores[kind as usize];
+            info.path = bin.as_ref().map(|b| b.path.clone());
+            if bin.is_none() {
+                info.version = None;
+            }
+            found.extend(bin);
+        }
+        if !found.is_empty() {
             let n = self.notifier();
-            spawn("vc-core-ver", move || n.send(Event::CoreVersion(vc::xray_process::version(&path))));
-        } else {
-            self.core_version = None;
+            spawn("vc-core-ver", move || {
+                for bin in found {
+                    n.send(Event::CoreVersion(bin.kind, bin.version()));
+                }
+            });
         }
     }
 
-    pub fn install_core(&mut self) {
-        if self.core_progress.is_some() {
+    /// Идёт ли пинг (в режиме реальной задержки он запускает временные ядра).
+    pub fn pinging(&self) -> bool {
+        self.pings.values().any(|p| *p == PingState::Pending)
+    }
+
+    pub fn install_core(&mut self, kind: CoreKind) {
+        if self.pinging() {
+            self.toast("Дождитесь окончания пинга", ToastKind::Info);
             return;
         }
-        if !matches!(self.conn, Conn::Idle) {
-            self.toast("Отключите VPN перед обновлением ядра", ToastKind::Error);
+        if self.cores.iter().any(|c| c.progress.is_some()) {
+            self.toast("Дождитесь окончания текущей загрузки ядра", ToastKind::Info);
+            return;
+        }
+        // Обновлять работающее ядро нельзя (файл занят); другое — можно.
+        if let Conn::Connected(s) = &self.conn
+            && s.core == kind
+        {
+            self.toast("Отключите VPN перед обновлением этого ядра", ToastKind::Error);
+            return;
+        }
+        if self.is_busy() {
+            self.toast("Дождитесь окончания подключения", ToastKind::Error);
             return;
         }
         let progress = Arc::new(Progress::default());
-        self.core_progress = Some(Arc::clone(&progress));
+        self.cores[kind as usize].progress = Some(Arc::clone(&progress));
         let dir = self.paths.core_dir();
         let n = self.notifier();
         let ctx = self.notifier.ctx.clone();
@@ -610,12 +669,12 @@ impl VcApp {
                     std::thread::sleep(Duration::from_millis(300));
                 }
             });
-            let r = vc::core_update::install(&dir, progress, None);
+            let r = vc::core_install::install(kind, &dir, progress, None);
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Ok(t) = ticker {
                 let _ = t.join();
             }
-            n.send(Event::CoreInstalled(r));
+            n.send(Event::CoreInstalled(kind, r));
         });
     }
 
@@ -692,7 +751,7 @@ impl VcApp {
     pub fn load_log(&mut self) {
         let path = match self.log_kind {
             LogKind::App => self.paths.app_log(),
-            LogKind::Xray => self.paths.xray_log(),
+            LogKind::Xray => self.paths.core_log(),
         };
         self.log_text = match vc::storage::tail_file(&path, 256 * 1024) {
             Ok(t) if t.trim().is_empty() => "Журнал пуст.".into(),
@@ -809,12 +868,15 @@ impl VcApp {
                         }
                     }
                 }
-                Event::CoreInstalled(r) => {
-                    self.core_progress = None;
+                Event::CoreInstalled(kind, r) => {
+                    self.cores[kind as usize].progress = None;
                     match r {
                         Ok(v) => {
-                            log::info!("Ядро xray {v} установлено");
-                            self.toast(format!("Ядро Xray {v} установлено"), ToastKind::Success);
+                            log::info!("Ядро {} {v} установлено", kind.label());
+                            self.toast(format!("Ядро {} {v} установлено", kind.label()), ToastKind::Success);
+                            if self.need_core == Some(kind) {
+                                self.need_core = None;
+                            }
                         }
                         Err(e) => {
                             log::error!("Установка ядра: {e}");
@@ -823,7 +885,7 @@ impl VcApp {
                     }
                     self.refresh_core_info();
                 }
-                Event::CoreVersion(v) => self.core_version = v,
+                Event::CoreVersion(kind, v) => self.cores[kind as usize].version = v,
                 Event::Ip { via_vpn, token, result } => {
                     if let Err(e) = &result {
                         log::warn!("{e}");
@@ -876,20 +938,20 @@ impl VcApp {
                         self.app_update = AppUpdate::Available(rel, Some(e));
                     }
                 },
-                Event::XrayKilled { auto, result } => {
-                    self.killing_xray = false;
+                Event::CoresKilled { auto, result } => {
+                    self.killing_cores = false;
                     match result {
                         Ok(r) => {
                             let mut msg = match r.killed {
-                                0 if !auto => "Зависших процессов xray не найдено".to_string(),
+                                0 if !auto => "Зависших процессов ядра не найдено".to_string(),
                                 0 => String::new(),
-                                n => format!("Завершено процессов xray: {n}"),
+                                n => format!("Завершено процессов ядра: {n}"),
                             };
                             if r.failed > 0 {
                                 msg.push_str(&format!("{}не удалось завершить: {} (нужны права администратора?)", if msg.is_empty() { "" } else { ". " }, r.failed));
                             }
                             if !auto && r.skipped > 0 {
-                                msg.push_str(&format!(". Сторонних xray не тронуто: {}", r.skipped));
+                                msg.push_str(&format!(". Процессов других программ не тронуто: {}", r.skipped));
                             }
                             if !msg.is_empty() {
                                 let kind = if r.failed > 0 { ToastKind::Error } else if r.killed > 0 { ToastKind::Success } else { ToastKind::Info };
@@ -897,7 +959,7 @@ impl VcApp {
                             }
                         }
                         Err(e) => {
-                            log::error!("Завершение xray: {e}");
+                            log::error!("Завершение процессов ядра: {e}");
                             if !auto {
                                 self.toast(e, ToastKind::Error);
                             }
@@ -1099,14 +1161,21 @@ impl VcApp {
 
     // ---------- Процессы ядра ----------
 
-    /// Завершает процессы xray, оставшиеся без VC. `all` — включая сторонние.
+    /// Завершает процессы ядер, оставшиеся без VC. `all` — включая сторонние.
     /// Ядро текущего сеанса не трогается; при ручном вызове VPN сначала отключается.
-    pub fn kill_xray(&mut self, all: bool, auto: bool) {
-        if self.killing_xray {
+    pub fn kill_cores(&mut self, all: bool, auto: bool) {
+        if self.killing_cores {
             return;
         }
         if self.is_busy() {
             self.toast("Дождитесь окончания подключения", ToastKind::Error);
+            return;
+        }
+        // Временные ядра замера задержки тоже лежат в папках VC — не обрываем их.
+        if self.pinging() {
+            if !auto {
+                self.toast("Дождитесь окончания пинга", ToastKind::Info);
+            }
             return;
         }
         if !auto && self.is_connected() {
@@ -1124,10 +1193,10 @@ impl VcApp {
             Conn::Connected(s) => vec![s.pid()],
             _ => Vec::new(),
         };
-        self.killing_xray = true;
-        let dirs = vc::xray_process::core_dirs(&self.paths.core_dir());
+        self.killing_cores = true;
+        let dirs = vc::cores::all_search_dirs(&self.paths.core_dir());
         let n = self.notifier();
-        spawn("vc-kill", move || n.send(Event::XrayKilled { auto, result: vc::procs::kill_xray(&dirs, all, &except) }));
+        spawn("vc-kill", move || n.send(Event::CoresKilled { auto, result: vc::procs::kill_cores(&dirs, all, &except) }));
     }
 
     /// Проверка состояния ядра; вызывается каждый кадр, сама операция — неблокирующая.

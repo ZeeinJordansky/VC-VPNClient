@@ -33,6 +33,21 @@ pub fn agent_with(total_timeout: Duration, via_proxy: Option<&str>, https_only: 
     Ok(cfg.new_agent())
 }
 
+/// Ссылка ведёт ровно на файл релиза репозитория `repo`:
+/// `https://github.com/{repo}/releases/download/<тег>/<файл>`. Сегменты `.`/`..`,
+/// percent-кодирование, query и лишние уровни отклоняются, чтобы после
+/// нормализации URL не увёл в другой репозиторий.
+pub fn is_release_download_url(url: &str, repo: &str) -> bool {
+    let Some(rest) = url.strip_prefix(&format!("https://github.com/{repo}/releases/download/")) else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    segs.len() == 2
+        && segs.iter().all(|s| {
+            !s.is_empty() && *s != "." && *s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        })
+}
+
 pub fn describe_error(e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(code) => format!("сервер ответил кодом {code}"),
@@ -46,5 +61,21 @@ pub fn describe_error(e: &ureq::Error) -> String {
         ureq::Error::TooManyRedirects => "слишком много переадресаций".into(),
         // Текст прочих ошибок может содержать адрес с токеном — не показываем его.
         _ => "ошибка запроса".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_urls() {
+        let r = "SagerNet/sing-box";
+        assert!(is_release_download_url("https://github.com/SagerNet/sing-box/releases/download/v1.14.6/sing-box-1.14.6-windows-amd64.zip", r));
+        assert!(!is_release_download_url("https://github.com/SagerNet/sing-box/releases/download/../../../evil/x/releases/download/v1/a.zip", r));
+        assert!(!is_release_download_url("https://github.com/SagerNet/sing-box/releases/download/v1/%2e%2e/a.zip", r));
+        assert!(!is_release_download_url("https://github.com/SagerNet/sing-box/releases/download/v1/a.zip?x=1", r));
+        assert!(!is_release_download_url("https://github.com/SagerNet/sing-box/releases/download/v1/a/b.zip", r));
+        assert!(!is_release_download_url("https://github.com/Other/sing-box/releases/download/v1/a.zip", r));
     }
 }

@@ -4,19 +4,23 @@
 //! проверить автоматически, вынесено сюда и покрыто модульными тестами.
 
 pub mod connect;
-pub mod core_update;
+pub mod core_install;
+pub mod core_process;
+pub mod cores;
 pub mod geoip;
 pub mod logger;
+pub mod mihomo_config;
 pub mod model;
 pub mod net;
 pub mod ping;
 pub mod platform;
+pub mod probe;
 pub mod procs;
 pub mod self_update;
+pub mod singbox_config;
 pub mod storage;
 pub mod subscription;
 pub mod sysproxy;
 pub mod uri;
 pub mod worldmap;
 pub mod xray_config;
-pub mod xray_process;

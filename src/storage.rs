@@ -70,8 +70,8 @@ impl Paths {
     pub fn app_log(&self) -> PathBuf {
         self.logs_dir().join("vc.log")
     }
-    pub fn xray_log(&self) -> PathBuf {
-        self.logs_dir().join("xray.log")
+    pub fn core_log(&self) -> PathBuf {
+        self.logs_dir().join("core.log")
     }
     pub fn core_dir(&self) -> PathBuf {
         self.data_dir.join("core")
@@ -195,14 +195,18 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 /// Атомарная запись: временный файл + fsync + rename. При сбое питания
 /// остаётся либо старая, либо новая версия, но не обрезанный файл.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    write_atomic(path, &data)
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("tmp");
     {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(&data)?;
+        f.write_all(data)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)

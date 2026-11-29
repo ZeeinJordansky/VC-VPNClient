@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Протокол исходящего соединения xray.
+/// Протокол исходящего соединения.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -16,6 +16,17 @@ pub enum Protocol {
     Vmess,
     Trojan,
     Shadowsocks,
+    Socks,
+    Hysteria,
+    Hysteria2,
+    Tuic,
+    #[serde(rename = "wireguard")]
+    WireGuard,
+    #[serde(rename = "anytls")]
+    AnyTls,
+    Naive,
+    /// ShadowsocksR (устаревший, есть только в mihomo).
+    Ssr,
 }
 
 impl Protocol {
@@ -25,15 +36,70 @@ impl Protocol {
             Protocol::Vmess => "VMess",
             Protocol::Trojan => "Trojan",
             Protocol::Shadowsocks => "Shadowsocks",
+            Protocol::Socks => "SOCKS5",
+            Protocol::Hysteria => "Hysteria",
+            Protocol::Hysteria2 => "Hysteria2",
+            Protocol::Tuic => "TUIC",
+            Protocol::WireGuard => "WireGuard",
+            Protocol::AnyTls => "AnyTLS",
+            Protocol::Naive => "NaiveProxy",
+            Protocol::Ssr => "ShadowsocksR",
         }
     }
+
+    /// Протоколы поверх UDP/QUIC: TCP-пинг до них ничего не говорит.
+    pub fn is_udp_based(self) -> bool {
+        matches!(self, Protocol::Hysteria | Protocol::Hysteria2 | Protocol::Tuic | Protocol::WireGuard)
+    }
+}
+
+/// Параметры, специфичные для протоколов помимо VLESS/VMess/Trojan.
+/// Пустые значения означают «по умолчанию ядра».
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ProtoOpts {
+    /// Имя пользователя: SOCKS5, NaiveProxy.
+    pub username: String,
+    /// Второй секрет: пароль TUIC.
+    pub password: String,
+    /// Shadowsocks SIP003: `obfs-local` | `v2ray-plugin`.
+    pub plugin: String,
+    /// Строка опций плагина в формате SIP003 (`obfs=http;obfs-host=...`).
+    pub plugin_opts: String,
+    /// Отключить проверку TLS-сертификата (insecure=1 в ссылке).
+    pub insecure: bool,
+    /// Hysteria2: `salamander`; Hysteria v1: `xplus`; SSR: obfs.
+    pub obfs: String,
+    /// Пароль/параметр обфускации.
+    pub obfs_password: String,
+    /// Перескок портов Hysteria/Hysteria2: `443,20000-30000`.
+    pub server_ports: String,
+    pub up_mbps: u32,
+    pub down_mbps: u32,
+    /// TUIC: cubic | new_reno | bbr.
+    pub congestion: String,
+    /// TUIC: native | quic.
+    pub udp_relay_mode: String,
+    /// WireGuard: адреса интерфейса клиента (CIDR).
+    pub local_address: Vec<String>,
+    /// WireGuard: публичный ключ сервера.
+    pub peer_public_key: String,
+    pub preshared_key: String,
+    /// WireGuard: 3 байта reserved (Cloudflare WARP).
+    pub reserved: Vec<u8>,
+    pub mtu: u16,
+    /// NaiveProxy поверх QUIC (`naive+quic://`).
+    pub quic: bool,
+    /// SSR: протокол и его параметр.
+    pub ssr_protocol: String,
+    pub ssr_protocol_param: String,
 }
 
 /// Параметры транспорта и шифрования (streamSettings в терминах xray).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct Transport {
-    /// tcp | ws | grpc | xhttp | httpupgrade | kcp
+    /// tcp | ws | grpc | xhttp | httpupgrade | kcp | h2 | quic
     pub network: String,
     /// none | tls | reality
     pub security: String,
@@ -71,12 +137,15 @@ pub struct Server {
     pub protocol: Protocol,
     pub address: String,
     pub port: u16,
-    /// UUID для VLESS/VMess, пароль для Trojan/Shadowsocks.
+    /// UUID для VLESS/VMess/TUIC, пароль для Trojan/Shadowsocks/Hysteria/AnyTLS/SOCKS/Naive,
+    /// приватный ключ для WireGuard.
     pub secret: String,
     /// Шифр Shadowsocks, security VMess, encryption VLESS.
     pub method: String,
     pub flow: String,
     pub transport: Transport,
+    /// Параметры остальных протоколов (hysteria2, TUIC, WireGuard, плагины SS…).
+    pub opts: ProtoOpts,
     /// Подписка, из которой пришёл сервер; `None` — добавлен вручную.
     pub subscription_id: Option<String>,
     /// Исходная ссылка — для копирования и повторного разбора.
@@ -84,13 +153,24 @@ pub struct Server {
 }
 
 impl Server {
+    /// Работает поверх UDP/QUIC (TCP-пинг до такого сервера ничего не говорит).
+    pub fn is_udp_based(&self) -> bool {
+        self.protocol.is_udp_based()
+            || matches!(self.transport.network.as_str(), "quic" | "kcp")
+            || (self.protocol == Protocol::Naive && self.opts.quic)
+            || self.opts.plugin_opts.split(';').any(|kv| kv.trim() == "mode=quic")
+    }
+
     pub fn summary(&self) -> String {
         let mut parts = vec![self.protocol.label().to_string()];
         if !self.transport.network.is_empty() && self.transport.network != "tcp" {
             parts.push(self.transport.network.clone());
         }
-        if !self.transport.security.is_empty() && self.transport.security != "none" {
+        if !self.transport.security.is_empty() && self.transport.security != "none" && !self.protocol.is_udp_based() {
             parts.push(self.transport.security.clone());
+        }
+        if !self.opts.plugin.is_empty() {
+            parts.push(self.opts.plugin.clone());
         }
         parts.join(" · ")
     }
@@ -242,6 +322,39 @@ pub enum VpnMode {
     Tun,
 }
 
+/// Ядро, через которое работает подключение.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoreKind {
+    #[default]
+    Xray,
+    SingBox,
+    Mihomo,
+}
+
+impl CoreKind {
+    pub const ALL: [CoreKind; 3] = [CoreKind::Xray, CoreKind::SingBox, CoreKind::Mihomo];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CoreKind::Xray => "Xray",
+            CoreKind::SingBox => "sing-box",
+            CoreKind::Mihomo => "mihomo",
+        }
+    }
+}
+
+/// Как измерять пинг серверов.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PingMode {
+    /// Время TCP-соединения до сервера; для UDP-протоколов — реальная задержка.
+    #[default]
+    Tcp,
+    /// HTTP-запрос через ядро ко всем серверам.
+    Real,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -274,6 +387,11 @@ pub struct Settings {
     pub show_ip_info: bool,
     /// Завершать оставшийся без VC процесс xray при запуске.
     pub kill_stale_xray: bool,
+    /// Предпочитаемое ядро.
+    pub core: CoreKind,
+    /// Брать другое установленное ядро, если выбранное не поддерживает сервер.
+    pub core_fallback: bool,
+    pub ping_mode: PingMode,
 }
 
 impl Default for Settings {
@@ -295,6 +413,9 @@ impl Default for Settings {
             app_update_checked_at: None,
             show_ip_info: true,
             kill_stale_xray: true,
+            core: CoreKind::Xray,
+            core_fallback: true,
+            ping_mode: PingMode::Tcp,
         }
     }
 }
@@ -417,6 +538,8 @@ mod tests {
         assert_eq!(s.socks_port, 10808);
         // новые поля версии 0.2 получают значения по умолчанию
         assert!(s.auto_update_subs && s.auto_update_app && s.show_ip_info && s.kill_stale_xray);
+        assert_eq!(s.core, CoreKind::Xray);
+        assert!(s.core_fallback);
         assert_eq!(s.sub_update_hours, 12);
     }
 }
