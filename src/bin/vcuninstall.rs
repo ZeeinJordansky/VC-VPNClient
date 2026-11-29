@@ -107,23 +107,6 @@ fn is_inside(candidate: &Path, parent: &Path) -> bool {
     candidate == parent || candidate.starts_with(parent)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn protected_install_directory_names_are_rejected() {
-        for name in ["Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users"] {
-            assert!(is_protected_install_directory(Path::new("C:\\").join(name).as_path()), "{name}");
-        }
-    }
-
-    #[test]
-    fn an_application_subfolder_is_not_rejected_by_name() {
-        assert!(!is_protected_install_directory(Path::new("C:\\Apps\\VC-VPNClient")));
-    }
-}
-
 #[cfg(windows)]
 fn schedule_install_folder_removal(directory: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
@@ -171,4 +154,21 @@ fn schedule_install_folder_removal(directory: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 fn schedule_install_folder_removal(_directory: &Path) -> Result<(), String> {
     Err("Удаление поддерживается в Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_install_directory_names_are_rejected() {
+        for name in ["Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users"] {
+            assert!(is_protected_install_directory(Path::new("C:\\").join(name).as_path()), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_application_subfolder_is_not_rejected_by_name() {
+        assert!(!is_protected_install_directory(Path::new("C:\\Apps\\VC-VPNClient")));
+    }
 }
