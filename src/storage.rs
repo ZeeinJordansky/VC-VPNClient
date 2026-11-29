@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+static WINDOWS_FILE_REPLACE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub const APP_DIR_NAME: &str = "VC-VPNClient";
 
 #[derive(Clone, Debug)]
@@ -249,6 +252,12 @@ fn replace_file_atomically(source: &Path, destination: &Path) -> io::Result<()> 
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
+
+    // Windows может вернуть ERROR_ACCESS_DENIED, если параллельные потоки
+    // одновременно заменяют один и тот же целевой файл.
+    let _replace_guard = WINDOWS_FILE_REPLACE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
