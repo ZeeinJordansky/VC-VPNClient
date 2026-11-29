@@ -4,7 +4,7 @@
 use super::app::{Event, Notifier};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -146,6 +146,34 @@ impl Drop for ActiveRequest {
     }
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::with_capacity(max_bytes.min(256));
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete HTTP line"))
+            };
+        }
+
+        let bytes_to_read = available
+            .iter()
+            .position(|byte| *byte == b'\\n')
+            .map_or(available.len(), |index| index + 1);
+        if line.len().saturating_add(bytes_to_read) > max_bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP line is too large"));
+        }
+
+        line.extend_from_slice(&available[..bytes_to_read]);
+        reader.consume(bytes_to_read);
+        if line.last() == Some(&b'\\n') {
+            return Ok(Some(line));
+        }
+    }
+}
+
 fn handle_request(mut stream: TcpStream, port: u16, token: &str, enabled: &AtomicBool, notifier: &Notifier) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
@@ -162,33 +190,61 @@ fn handle_request(mut stream: TcpStream, port: u16, token: &str, enabled: &Atomi
         Err(_) => return,
     };
     let mut reader = BufReader::new(cloned);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.len() > 4096 {
-        respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad request", None);
-        return;
-    }
+    const MAX_REQUEST_LINE: usize = 4096;
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+    let request_bytes = match read_bounded_line(&mut reader, MAX_REQUEST_LINE) {
+        Ok(Some(line)) => line,
+        Ok(None) | Err(_) => {
+            respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad request", None);
+            return;
+        }
+    };
+    let request_line = match String::from_utf8(request_bytes.clone()) {
+        Ok(line) => line,
+        Err(_) => {
+            respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad request", None);
+            return;
+        }
+    };
     let mut request = request_line.split_ascii_whitespace();
     let method = request.next().unwrap_or_default();
     let target = request.next().unwrap_or_default();
+    let version = request.next().unwrap_or_default();
     let path = target.split('?').next().unwrap_or_default();
-    if method.is_empty() || path.is_empty() {
+    if request.next().is_some()
+        || !matches!(method, "GET" | "POST")
+        || !target.starts_with('/')
+        || path.is_empty()
+        || version != "HTTP/1.1"
+    {
         respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad request", None);
         return;
     }
 
     let mut headers = HashMap::new();
-    let mut header_bytes = request_line.len();
+    let mut header_bytes = request_bytes.len();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad request", None);
-            return;
-        }
-        header_bytes += line.len();
-        if header_bytes > 16 * 1024 {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
             respond(&mut stream, 431, "text/plain; charset=utf-8", "Headers too large", None);
             return;
         }
+        let line = match read_bounded_line(&mut reader, remaining.min(4096)) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => {
+                respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad header", None);
+                return;
+            }
+        };
+        header_bytes += line.len();
+        let line = match String::from_utf8(line) {
+            Ok(line) => line,
+            Err(_) => {
+                respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad header", None);
+                return;
+            }
+        };
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -196,7 +252,16 @@ fn handle_request(mut stream: TcpStream, port: u16, token: &str, enabled: &Atomi
             respond(&mut stream, 400, "text/plain; charset=utf-8", "Bad header", None);
             return;
         };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() || headers.insert(name, value.trim().to_string()).is_some() {
+            respond(&mut stream, 400, "text/plain; charset=utf-8", "Duplicate or empty header", None);
+            return;
+        }
+    }
+
+    if headers.contains_key("transfer-encoding") {
+        respond(&mut stream, 400, "text/plain; charset=utf-8", "Unsupported transfer encoding", None);
+        return;
     }
 
     let host = headers.get("host").map(String::as_str).unwrap_or_default();
@@ -230,10 +295,16 @@ fn handle_request(mut stream: TcpStream, port: u16, token: &str, enabled: &Atomi
         return;
     }
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_length = match headers.get("content-length") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(length) => length,
+            Err(_) => {
+                respond(&mut stream, 400, "text/plain; charset=utf-8", "Invalid content length", None);
+                return;
+            }
+        },
+        None => 0,
+    };
     if content_length > 8192 {
         respond(&mut stream, 413, "text/plain; charset=utf-8", "Body too large", None);
         return;
@@ -343,6 +414,38 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str, 
     let _ = stream.write_all(headers.as_bytes());
     let _ = stream.write_all(body.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_http_line_accepts_valid_lines_and_eof() {
+        let mut input = Cursor::new(b"Host: 127.0.0.1:1234\\r\\n\\r\\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut input, 64).unwrap().unwrap(),
+            b"Host: 127.0.0.1:1234\\r\\n"
+        );
+        assert_eq!(read_bounded_line(&mut input, 64).unwrap().unwrap(), b"\\r\\n");
+        assert!(read_bounded_line(&mut input, 64).unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_http_line_rejects_long_or_incomplete_lines() {
+        let mut long = Cursor::new(b"123456789\\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut long, 8).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut incomplete = Cursor::new(b"Host: value".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut incomplete, 32).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 }
 
 const DASHBOARD: &str = r#"<!doctype html>
