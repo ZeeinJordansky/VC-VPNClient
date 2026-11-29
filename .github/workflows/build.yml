@@ -67,12 +67,14 @@ jobs:
           $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
           New-Item -ItemType Directory -Force dist/VC-VPNClient/core | Out-Null
           Copy-Item target/release/VC.exe dist/VC-VPNClient/
+          Copy-Item target/release/vclient.exe dist/VC-VPNClient/
           foreach ($f in "xray.exe","wintun.dll","geoip.dat","geosite.dat") { Copy-Item "xray/$f" dist/VC-VPNClient/core/ }
           Copy-Item xray/LICENSE dist/VC-VPNClient/core/LICENSE-xray.txt
           Copy-Item xray/LICENSE-Wintun dist/VC-VPNClient/core/LICENSE-wintun.txt
           Copy-Item LICENSE dist/VC-VPNClient/LICENSE.txt
           Compress-Archive -Path dist/VC-VPNClient -DestinationPath "dist/VC-VPNClient-$ver-windows-x64.zip"
           Copy-Item target/release/VC.exe dist/VC.exe
+          Copy-Item target/release/vclient.exe dist/vclient.exe
           # Суммы для автообновления VC (формат sha256sum).
           $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
           [IO.File]::WriteAllText("dist/SHA256SUMS.txt", ($sums -join "`n") + "`n")
@@ -83,6 +85,7 @@ jobs:
           name: VC-VPNClient-windows-x64
           path: |
             dist/VC.exe
+            dist/vclient.exe
             dist/*.zip
             dist/SHA256SUMS.txt
 
