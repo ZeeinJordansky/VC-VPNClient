@@ -35,10 +35,6 @@ pub fn http_via_socks(port: u16, timeout: Duration) -> Result<u32, String> {
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
     let _ = s.set_nodelay(true);
-    let io = |e: std::io::Error| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "таймаут".to_string(),
-        _ => "нет ответа".to_string(),
-    };
     s.write_all(&[5, 1, 0]).map_err(|e| io_at("SOCKS greeting", e))?;
     let mut hello = [0u8; 2];
     s.read_exact(&mut hello).map_err(|e| io_at("SOCKS greeting response", e))?;
