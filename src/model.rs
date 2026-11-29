@@ -367,6 +367,16 @@ pub enum Theme {
     Light,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccentColor {
+    #[default]
+    Mint,
+    Blue,
+    Amber,
+    Coral,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -401,6 +411,10 @@ pub struct Settings {
     pub ping_mode_manual: bool,
     /// Доступ к локальной веб-панели управления.
     pub web_enabled: bool,
+    /// Цвет акцентных элементов интерфейса.
+    pub accent_color: AccentColor,
+    /// Использовать собственную строку заголовка окна с кнопками управления.
+    pub custom_window_frame: bool,
 }
 
 impl Default for Settings {
@@ -427,6 +441,8 @@ impl Default for Settings {
             ping_mode: PingMode::Real,
             ping_mode_manual: false,
             web_enabled: false,
+            accent_color: AccentColor::Mint,
+            custom_window_frame: false,
         }
     }
 }

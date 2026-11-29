@@ -3,7 +3,7 @@
 //! и используются только по смыслу.
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
-use vc::model::Theme;
+use vc::model::{AccentColor, Theme};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -57,15 +57,55 @@ pub const LIGHT: Palette = Palette {
     danger_soft: Color32::from_rgb(0xFB, 0xE4, 0xE4),
 };
 
-pub fn palette(theme: Theme) -> Palette {
-    match theme {
+pub fn palette(theme: Theme, accent: AccentColor) -> Palette {
+    let mut palette = match theme {
         Theme::Dark => DARK,
         Theme::Light => LIGHT,
+    };
+    let (main, strong, soft, on_accent) = match accent {
+        AccentColor::Mint => (
+            Color32::from_rgb(0x25, 0xB8, 0x94),
+            Color32::from_rgb(0x1F, 0xA3, 0x82),
+            Color32::from_rgb(0x15, 0x33, 0x2C),
+            Color32::from_rgb(0x07, 0x1C, 0x16),
+        ),
+        AccentColor::Blue => (
+            Color32::from_rgb(0x4C, 0x9D, 0xD9),
+            Color32::from_rgb(0x32, 0x82, 0xC0),
+            Color32::from_rgb(0x1C, 0x32, 0x45),
+            Color32::WHITE,
+        ),
+        AccentColor::Amber => (
+            Color32::from_rgb(0xD6, 0xA0, 0x45),
+            Color32::from_rgb(0xB9, 0x83, 0x2E),
+            Color32::from_rgb(0x3A, 0x2F, 0x1B),
+            Color32::from_rgb(0x1F, 0x19, 0x0B),
+        ),
+        AccentColor::Coral => (
+            Color32::from_rgb(0xD9, 0x7A, 0x6C),
+            Color32::from_rgb(0xBF, 0x62, 0x55),
+            Color32::from_rgb(0x3B, 0x25, 0x23),
+            Color32::from_rgb(0x23, 0x13, 0x12),
+        ),
+    };
+    palette.accent = main;
+    palette.accent_strong = strong;
+    palette.accent_soft = soft;
+    palette.on_accent = on_accent;
+    if theme == Theme::Light {
+        palette.accent_soft = match accent {
+            AccentColor::Mint => Color32::from_rgb(0xDD, 0xF2, 0xEC),
+            AccentColor::Blue => Color32::from_rgb(0xE2, 0xEE, 0xF8),
+            AccentColor::Amber => Color32::from_rgb(0xF7, 0xED, 0xD8),
+            AccentColor::Coral => Color32::from_rgb(0xF8, 0xE8, 0xE5),
+        };
+        palette.on_accent = Color32::WHITE;
     }
+    palette
 }
 
-pub fn apply(ctx: &egui::Context, theme: Theme) {
-    let p = palette(theme);
+pub fn apply(ctx: &egui::Context, theme: Theme, accent: AccentColor) {
+    let p = palette(theme, accent);
     let mut v = if theme == Theme::Dark { Visuals::dark() } else { Visuals::light() };
     let r = CornerRadius::same(6);
     v.override_text_color = Some(p.text);

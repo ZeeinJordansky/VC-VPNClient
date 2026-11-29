@@ -30,6 +30,14 @@ impl VcApp {
         let p = self.palette();
         self.handle_global_paste(ui);
 
+        if self.frame_applied != Some(self.settings.custom_window_frame) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(!self.settings.custom_window_frame));
+            self.frame_applied = Some(self.settings.custom_window_frame);
+        }
+        if self.settings.custom_window_frame {
+            self.custom_titlebar(ui.ctx(), &p);
+        }
+
         egui::Panel::left("vc-sidebar")
             .exact_size(SIDEBAR_W)
             .resizable(false)
@@ -57,6 +65,39 @@ impl VcApp {
         if self.close_requested {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn custom_titlebar(&mut self, ctx: &egui::Context, p: &Palette) {
+        egui::TopBottomPanel::top("vc-custom-titlebar")
+            .exact_height(38.0)
+            .frame(egui::Frame::new().fill(p.sidebar).stroke(Stroke::new(1.0, p.border)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    if let Some(logo) = &self.logo {
+                        ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(22.0, 22.0)));
+                    }
+                    ui.label(RichText::new("VC — VPNClient").font(strong(13.0)).color(p.text));
+
+                    let drag_width = (ui.available_width() - 136.0).max(0.0);
+                    let (_, rect) = ui.allocate_space(vec2(drag_width, 28.0));
+                    let drag = ui.interact(rect, ui.id().with("window-drag"), Sense::click_and_drag());
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    if ui.button("×").on_hover_text("Закрыть").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                    if ui.button(if maximized { "❐" } else { "□" }).on_hover_text(if maximized { "Восстановить" } else { "Развернуть" }).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if ui.button("—").on_hover_text("Свернуть").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                });
+            });
     }
 
     /// Ctrl+V вне полей ввода — импорт ссылок из буфера обмена.
@@ -774,7 +815,7 @@ impl VcApp {
             widgets::card(ui, p, |ui| self.settings_auto_update(ui, p));
             ui.add_space(12.0);
 
-            widgets::section_label(ui, p, "Подключение");
+            widgets::section_label(ui, p, "Маршрутизация и подключение");
             widgets::card(ui, p, |ui| {
                 if !matches!(self.conn, Conn::Idle) {
                     ui.label(RichText::new("Изменения применятся при следующем подключении.").size(12.5).color(p.warn));
@@ -789,10 +830,10 @@ impl VcApp {
                     ui.label("Системный прокси");
                     ui.checkbox(&mut self.settings.set_system_proxy, "Включать в режиме «Прокси»");
                     ui.end_row();
-                    ui.label("Локальная сеть");
-                    ui.checkbox(&mut self.settings.bypass_lan, "Не пускать через VPN (LAN, 192.168.x.x и т. п.)");
+                    ui.label("Маршруты LAN");
+                    ui.checkbox(&mut self.settings.bypass_lan, "Не направлять локальную сеть через VPN");
                     ui.end_row();
-                    ui.label("DNS для «Весь трафик»");
+                    ui.label("DNS для TUN");
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut self.tun_dns_edit).desired_width(140.0));
                         let valid = self.tun_dns_edit.trim().parse::<std::net::IpAddr>().is_ok();
@@ -803,6 +844,7 @@ impl VcApp {
                             ui.label(RichText::new("Нужен IP-адрес").color(p.danger).size(12.5));
                         }
                     });
+                    ui.end_row();
                     ui.end_row();
                     ui.label("Пинг");
                     ui.vertical(|ui| {
@@ -879,7 +921,33 @@ impl VcApp {
                 let mut t = self.settings.theme;
                 if widgets::segmented(ui, p, &mut t, &[(Theme::Dark, "Тёмная"), (Theme::Light, "Светлая")], true) {
                     self.settings.theme = t;
-                    theme::apply(ui.ctx(), t);
+                    theme::apply(ui.ctx(), t, self.settings.accent_color);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Цвет акцента");
+                    egui::ComboBox::from_id_salt("vc-accent-color")
+                        .selected_text(match self.settings.accent_color {
+                            vc::model::AccentColor::Mint => "Мятный",
+                            vc::model::AccentColor::Blue => "Синий",
+                            vc::model::AccentColor::Amber => "Янтарный",
+                            vc::model::AccentColor::Coral => "Коралловый",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (value, label) in [
+                                (vc::model::AccentColor::Mint, "Мятный"),
+                                (vc::model::AccentColor::Blue, "Синий"),
+                                (vc::model::AccentColor::Amber, "Янтарный"),
+                                (vc::model::AccentColor::Coral, "Коралловый"),
+                            ] {
+                                if ui.selectable_value(&mut self.settings.accent_color, value, label).changed() {
+                                    theme::apply(ui.ctx(), self.settings.theme, value);
+                                }
+                            }
+                        });
+                });
+                if ui.checkbox(&mut self.settings.custom_window_frame, "Использовать собственную рамку окна").changed() {
+                    self.frame_applied = None;
                 }
             });
             ui.add_space(12.0);

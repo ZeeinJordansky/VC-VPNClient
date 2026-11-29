@@ -174,6 +174,7 @@ pub struct VcApp {
     pub reconnect_pending: bool,
     pub close_requested: bool,
     pub web_server: Option<WebServer>,
+    frame_applied: Option<bool>,
     pub ip: IpState,
     pub app_update: AppUpdate,
     /// Подписки, обновляемые по расписанию (без всплывающих уведомлений об успехе).
@@ -196,7 +197,7 @@ impl VcApp {
         }
         let profiles = paths.load_profiles();
         theme::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, settings.theme);
+        theme::apply(&cc.egui_ctx, settings.theme, settings.accent_color);
         let (tx, rx) = channel();
         let notifier = Notifier { tx, ctx: cc.egui_ctx.clone() };
         let logo = load_logo(&cc.egui_ctx);
@@ -229,6 +230,7 @@ impl VcApp {
             reconnect_pending: false,
             close_requested: false,
             web_server: None,
+            frame_applied: None,
             ip: IpState::default(),
             app_update: AppUpdate::Idle,
             auto_subs: HashSet::new(),
@@ -290,7 +292,7 @@ impl VcApp {
     }
 
     pub fn palette(&self) -> theme::Palette {
-        theme::palette(self.settings.theme)
+        theme::palette(self.settings.theme, self.settings.accent_color)
     }
 
     pub fn notifier(&self) -> Notifier {
@@ -1000,6 +1002,15 @@ impl VcApp {
                                 let ids = self.profiles.servers.iter().map(|server| server.id.clone()).collect();
                                 self.ping_servers(ids);
                                 Ok(serde_json::json!({"ok": true}).to_string())
+                            }
+                        }
+                        WebCommand::Import(text) => {
+                            if text.trim().is_empty() {
+                                Err("QR-код пуст".to_string())
+                            } else if self.import_text(&text) {
+                                Ok(serde_json::json!({"ok": true, "message": "Данные QR-кода импортированы"}).to_string())
+                            } else {
+                                Err("В QR-коде не найдены подходящие ссылки".to_string())
                             }
                         }
                         WebCommand::Select(id) => {

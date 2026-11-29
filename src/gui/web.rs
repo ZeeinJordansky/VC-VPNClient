@@ -19,6 +19,7 @@ pub enum WebCommand {
     Disconnect,
     Ping,
     Select(String),
+    Import(String),
     Enable,
     Disable,
 }
@@ -263,6 +264,21 @@ fn handle_request(mut stream: TcpStream, port: u16, token: &str, enabled: &Atomi
         return;
     }
 
+    if method == "POST" && path == "/api/import" {
+        let text = match String::from_utf8(body) {
+            Ok(text) if text.len() <= 8192 => text,
+            _ => {
+                respond_json(&mut stream, 400, r#"{"error":"QR-код содержит некорректный или слишком большой текст"}"#);
+                return;
+            }
+        };
+        match dispatch(notifier, WebCommand::Import(text)) {
+            Ok(payload) => respond_json(&mut stream, 200, &payload),
+            Err(error) => respond_json(&mut stream, 400, &serde_json::json!({"error": error}).to_string()),
+        }
+        return;
+    }
+
     let command = match (method, path) {
         ("GET", "/api/state") => WebCommand::State,
         ("POST", "/api/connect") => WebCommand::Connect,
@@ -359,6 +375,9 @@ button:hover{background:#30414d;border-color:#637684}button:disabled{opacity:.5;
 .server-top{display:flex;justify-content:space-between;gap:12px;align-items:center}.server-name{font-weight:650;overflow-wrap:anywhere}
 .server-meta{color:#94a3af;font-size:12px;margin:8px 0 12px;overflow-wrap:anywhere}.server-actions{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .muted{color:#93a1ac;font-size:12px}.error{color:#f0a3a3;min-height:20px;margin:12px 0 0}
+.file-button{border:1px solid #43515c;background:#25323c;color:#e8edf2;border-radius:10px;padding:10px 14px;cursor:pointer}
+#qr-video{display:none;width:min(100%,520px);margin-top:14px;border:1px solid #34434e;border-radius:12px;background:#0d1216}
+
 @media(max-width:680px){main{padding:20px 14px 40px}.servers{grid-template-columns:1fr}.metrics{grid-template-columns:1fr}header{align-items:flex-start;flex-direction:column}}
 </style>
 </head>
@@ -380,6 +399,16 @@ button:hover{background:#30414d;border-color:#637684}button:disabled{opacity:.5;
   <button id="refresh">Обновить</button>
   <button id="ping">Проверить задержку</button>
  </div>
+</section>
+<section class="panel">
+ <div class="panel-head"><h2>Импорт по QR-коду</h2><span class="muted">Сервер или подписка</span></div>
+ <div class="actions">
+  <button class="primary" id="start-camera">Открыть камеру</button>
+  <label class="file-button">Выбрать изображение <input id="qr-file" type="file" accept="image/*" hidden></label>
+  <button id="stop-camera" disabled>Остановить камеру</button>
+ </div>
+ <video id="qr-video" playsinline muted></video>
+ <div class="muted" id="qr-hint" style="margin-top:10px">Наведите камеру на QR-код ссылки сервера или подписки.</div>
 </section>
 <section class="panel">
  <div class="panel-head"><h2>Серверы</h2><span class="muted">Порядок как в приложении</span></div>
@@ -439,6 +468,50 @@ button:hover{background:#30414d;border-color:#637684}button:disabled{opacity:.5;
    $("error").textContent="";
   } catch(e) { $("status").textContent="Нет связи с VC"; $("error").textContent=e.message; }
  }
+ let scanner=null, camera=null, scanning=false;
+ async function importQr(value) {
+  const response=await fetch("/api/import",{method:"POST",headers:{"Authorization":"Bearer "+token,"Content-Type":"text/plain; charset=utf-8"},body:value});
+  const data=await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(data.error||"Не удалось импортировать QR-код");
+  $("qr-hint").textContent=data.message||"QR-код импортирован";
+  stopCamera(); await refresh();
+ }
+ function stopCamera() {
+  scanning=false;
+  if(camera) { camera.getTracks().forEach(track=>track.stop()); camera=null; }
+  $("qr-video").srcObject=null; $("qr-video").style.display="none"; $("stop-camera").disabled=true;
+ }
+ async function scanVideo() {
+  if(!scanning||!camera) return;
+  try {
+   const codes=await scanner.detect($("qr-video"));
+   if(codes.length) { await importQr(codes[0].rawValue); return; }
+   requestAnimationFrame(scanVideo);
+  } catch(e) { $("qr-hint").textContent=e.message; stopCamera(); }
+ }
+ $("start-camera").addEventListener("click",async()=>{
+  try {
+   if(!("BarcodeDetector" in window)) throw new Error("Сканирование камерой не поддерживается этим браузером. Выберите изображение QR-кода.");
+   scanner=new BarcodeDetector({formats:["qr_code"]});
+   camera=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+   $("qr-video").srcObject=camera; $("qr-video").style.display="block"; await $("qr-video").play();
+   $("stop-camera").disabled=false; $("qr-hint").textContent="Камера активна. Наведите QR-код в кадр.";
+   scanning=true; requestAnimationFrame(scanVideo);
+  } catch(e) { $("qr-hint").textContent=e.message; stopCamera(); }
+ });
+ $("stop-camera").addEventListener("click",stopCamera);
+ $("qr-file").addEventListener("change",async event=>{
+  const file=event.target.files?.[0]; if(!file) return;
+  try {
+   if(!("BarcodeDetector" in window)) throw new Error("Этот браузер не умеет читать QR-коды из изображений.");
+   scanner=new BarcodeDetector({formats:["qr_code"]});
+   const bitmap=await createImageBitmap(file);
+   const codes=await scanner.detect(bitmap); bitmap.close();
+   if(!codes.length) throw new Error("QR-код на изображении не найден.");
+   await importQr(codes[0].rawValue);
+  } catch(e) { $("qr-hint").textContent=e.message; }
+  finally { event.target.value=""; }
+ });
  $("refresh").addEventListener("click",refresh);
  $("ping").addEventListener("click",async()=>{try{await api("/api/ping","POST",{});await refresh();}catch(e){$("error").textContent=e.message;}});
  refresh(); setInterval(refresh,3000);
