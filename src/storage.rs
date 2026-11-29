@@ -7,8 +7,12 @@
 use crate::model::{Profiles, Settings};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub const APP_DIR_NAME: &str = "VC-VPNClient";
 
@@ -199,17 +203,67 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
     write_atomic(path, &data)
 }
 
-pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+
+    // Уникальное имя исключает гонку двух одновременных сохранений одного файла.
+    let file_name = path.file_name().unwrap_or(std::ffi::OsStr::new("data")).to_string_lossy();
+    let mut temporary = None;
+    for _ in 0..64 {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.{}.{sequence}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                temporary = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
-    fs::rename(&tmp, path)
+
+    let (temporary_path, mut file) = temporary.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "Не удалось создать уникальный временный файл")
+    })?;
+
+    let write_result = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+
+    if let Err(error) = replace_file_atomically(&temporary_path, path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let succeeded = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
+    if succeeded == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
 }
 
 /// Последние `max_bytes` байт текстового файла (для просмотра журналов).
@@ -240,6 +294,41 @@ mod tests {
         let d = std::env::temp_dir().join(format!("vc-test-{tag}-{}", crate::model::new_id()));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let directory = tmpdir("atomic-replace");
+        let path = directory.join("settings.json");
+
+        write_atomic(&path, br#"{"version":1}"#).unwrap();
+        write_atomic(&path, br#"{"version":2}"#).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), br#"{"version":2}"#);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_use_independent_temporary_files() {
+        let directory = tmpdir("atomic-concurrent");
+        let path = directory.join("profiles.json");
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let content = format!("worker-{index}-{}", "x".repeat(4096));
+                    write_atomic(&path, content.as_bytes()).unwrap();
+                    content
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let actual = fs::read_to_string(&path).unwrap();
+        assert!(results.iter().any(|expected| expected == &actual));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
