@@ -89,8 +89,8 @@ pub fn import_text(text: &str) -> ImportBatch {
         let mut found_link = false;
         for raw in line.split_whitespace() {
             let token = raw
-                .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '[' | '{' | '(' | '-' | '*'))
-                .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ']' | '}' | ')'));
+                .trim_start_matches(['"', '\'', '[', '{', '(', '-', '*'])
+                .trim_end_matches(['"', '\'', ',', ';', ']', '}', ')']);
             if token.is_empty() || !token.contains("://") {
                 continue;
             }
