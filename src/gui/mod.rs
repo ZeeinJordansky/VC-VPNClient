@@ -4,6 +4,7 @@ pub mod app;
 pub mod netmap;
 pub mod pages;
 pub mod theme;
+pub mod web;
 pub mod widgets;
 
 use eframe::egui;
