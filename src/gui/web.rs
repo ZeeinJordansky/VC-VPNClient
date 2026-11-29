@@ -160,7 +160,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 
         let bytes_to_read = available
             .iter()
-            .position(|byte| *byte == b'\\n')
+            .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
         if line.len().saturating_add(bytes_to_read) > max_bytes {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP line is too large"));
@@ -168,7 +168,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 
         line.extend_from_slice(&available[..bytes_to_read]);
         reader.consume(bytes_to_read);
-        if line.last() == Some(&b'\\n') {
+        if line.last() == Some(&b'\n') {
             return Ok(Some(line));
         }
     }
@@ -423,18 +423,18 @@ mod tests {
 
     #[test]
     fn bounded_http_line_accepts_valid_lines_and_eof() {
-        let mut input = Cursor::new(b"Host: 127.0.0.1:1234\\r\\n\\r\\n".to_vec());
+        let mut input = Cursor::new(b"Host: 127.0.0.1:1234\r\n\r\n".to_vec());
         assert_eq!(
             read_bounded_line(&mut input, 64).unwrap().unwrap(),
-            b"Host: 127.0.0.1:1234\\r\\n"
+            b"Host: 127.0.0.1:1234\r\n"
         );
-        assert_eq!(read_bounded_line(&mut input, 64).unwrap().unwrap(), b"\\r\\n");
+        assert_eq!(read_bounded_line(&mut input, 64).unwrap().unwrap(), b"\r\n");
         assert!(read_bounded_line(&mut input, 64).unwrap().is_none());
     }
 
     #[test]
     fn bounded_http_line_rejects_long_or_incomplete_lines() {
-        let mut long = Cursor::new(b"123456789\\n".to_vec());
+        let mut long = Cursor::new(b"123456789\n".to_vec());
         assert_eq!(
             read_bounded_line(&mut long, 8).unwrap_err().kind(),
             io::ErrorKind::InvalidData
