@@ -846,30 +846,7 @@ impl VcApp {
                     });
                     ui.end_row();
                     ui.end_row();
-                    ui.label("Пинг");
-                    ui.vertical(|ui| {
-                        let mut mode = self.settings.ping_mode;
-                        if widgets::segmented(ui, p, &mut mode, &[(PingMode::Tcp, "TCP-порт"), (PingMode::Real, "Через VPN")], true) {
-                            self.settings.ping_mode = mode;
-                            self.settings.ping_mode_manual = true;
-                        }
-                        let hint = match mode {
-                            PingMode::Tcp => "Диагностика TCP-порта: не подтверждает работоспособность VPN-туннеля.",
-                            PingMode::Real => "Проверка HTTP-ответа через каждый сервер (ядро запускается на время проверки).",
-                        };
-                        ui.label(RichText::new(hint).size(12.0).color(p.muted));
-                    });
-                    ui.end_row();
-                    ui.label("Таймаут пинга");
-                    ui.add(egui::Slider::new(&mut self.settings.ping_timeout_ms, 500..=10_000).suffix(" мс").step_by(100.0));
-                    ui.end_row();
-                    ui.label("Уровень журнала ядра");
-                    egui::ComboBox::from_id_salt("vc-loglevel").selected_text(self.settings.xray_log_level.clone()).show_ui(ui, |ui| {
-                        for l in LOG_LEVELS {
-                            ui.selectable_value(&mut self.settings.xray_log_level, l.to_string(), l);
-                        }
-                    });
-                    ui.end_row();
+                    
                 });
                 if self.settings.socks_port == self.settings.http_port {
                     ui.label(RichText::new("SOCKS- и HTTP-порт должны различаться.").color(p.danger).size(12.5));
@@ -911,7 +888,38 @@ impl VcApp {
                         ui.add(egui::Spinner::new().size(16.0).color(p.accent));
                     }
                 });
-                ui.add_space(4.0);
+            });
+            ui.add_space(12.0);
+
+            widgets::section_label(ui, p, "Расширенные настройки (для опытных)");
+            widgets::card(ui, p, |ui| {
+                ui.label(RichText::new("Параметры диагностики и фоновых процессов.").color(p.muted).size(12.5));
+                ui.add_space(8.0);
+                ui.label("Проверка доступности серверов");
+                let mut mode = self.settings.ping_mode;
+                if widgets::segmented(ui, p, &mut mode, &[(PingMode::Tcp, "TCP-порт"), (PingMode::Real, "Через VPN")], true) {
+                    self.settings.ping_mode = mode;
+                    self.settings.ping_mode_manual = true;
+                }
+                let hint = match mode {
+                    PingMode::Tcp => "Проверяется TCP-порт, а не работоспособность VPN.",
+                    PingMode::Real => "Проверяется HTTP-ответ через временный VPN-туннель.",
+                };
+                ui.label(RichText::new(hint).size(12.0).color(p.muted));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Таймаут проверки");
+                    ui.add(egui::Slider::new(&mut self.settings.ping_timeout_ms, 500..=10_000).suffix(" мс").step_by(100.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Уровень журнала ядра");
+                    egui::ComboBox::from_id_salt("vc-loglevel").selected_text(self.settings.xray_log_level.clone()).show_ui(ui, |ui| {
+                        for level in LOG_LEVELS {
+                            ui.selectable_value(&mut self.settings.xray_log_level, level.to_string(), level);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
                 ui.checkbox(&mut self.settings.kill_stale_xray, "Автоматически завершать оставшиеся ядра VC при запуске");
             });
             ui.add_space(12.0);

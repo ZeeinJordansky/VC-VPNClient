@@ -174,7 +174,7 @@ pub struct VcApp {
     pub reconnect_pending: bool,
     pub close_requested: bool,
     pub web_server: Option<WebServer>,
-    frame_applied: Option<bool>,
+    pub frame_applied: Option<bool>,
     pub ip: IpState,
     pub app_update: AppUpdate,
     /// Подписки, обновляемые по расписанию (без всплывающих уведомлений об успехе).
@@ -743,7 +743,7 @@ impl VcApp {
                     self.tun_dns_edit = self.settings.tun_dns.clone();
                     self.profiles = new_paths.load_profiles();
                     self.pings.clear();
-                    super::theme::apply(&self.notifier.ctx, self.settings.theme);
+                    super::theme::apply(&self.notifier.ctx, self.settings.theme, self.settings.accent_color);
                 }
                 log::info!("Папка данных изменена: {}", new_paths.data_dir.display());
                 self.paths = new_paths;
