@@ -23,6 +23,10 @@ pub const PRIVATE_CIDRS: [&str; 9] = [
     "::1/128",
 ];
 
+fn tun_adapter_name() -> String {
+    format!("{TUN_NAME}-{}", crate::model::new_id())
+}
+
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
     pub mode: VpnMode,
@@ -71,7 +75,7 @@ pub fn build(server: &Server, opts: &BuildOptions) -> Value {
             inbounds.push(json!({
                 "tag": "tun", "port": 0, "protocol": "tun",
                 "settings": {
-                    "name": TUN_NAME,
+                    "name": tun_adapter_name(),
                     "desc": "VC VPN",
                     "mtu": 1500,
                     "gateway": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
@@ -361,6 +365,11 @@ mod tests {
         assert_eq!(out["streamSettings"]["tlsSettings"]["serverName"], "example.com");
         assert_eq!(out["streamSettings"]["wsSettings"]["host"], "example.com");
         assert_eq!(cfg["inbounds"][0]["protocol"], "tun");
+        let adapter_name = cfg["inbounds"][0]["settings"]["name"].as_str().unwrap();
+        assert!(adapter_name.starts_with(&format!("{TUN_NAME}-")));
+        assert!(adapter_name.len() <= 64);
+        let next_config = build(&s, &opts(VpnMode::Tun, Some(ip)));
+        assert_ne!(adapter_name, next_config["inbounds"][0]["settings"]["name"].as_str().unwrap());
         assert_eq!(cfg["routing"]["rules"][0]["outboundTag"], "dns-out");
         assert!(cfg["dns"].is_object());
     }
