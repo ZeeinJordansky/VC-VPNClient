@@ -884,6 +884,38 @@ impl VcApp {
             });
             ui.add_space(12.0);
 
+            widgets::section_label(ui, p, "Веб-панель");
+            widgets::card(ui, p, |ui| {
+                ui.label(RichText::new("Управляйте подключением и выбирайте серверы через браузер на этом компьютере. Панель доступна только через localhost.").color(p.muted).size(12.5));
+                ui.add_space(6.0);
+                if self.web_server.is_none() {
+                    ui.label(RichText::new("Локальный сервер панели не запущен. Подробности — в журнале приложения.").color(p.danger).size(12.5));
+                } else {
+                    let changed = ui.checkbox(&mut self.settings.web_enabled, "Разрешить управление через браузер").changed();
+                    if changed {
+                        if let Some(server) = &self.web_server {
+                            server.set_enabled(self.settings.web_enabled);
+                        }
+                        self.save_settings_if_changed();
+                        self.toast(
+                            if self.settings.web_enabled { "Веб-панель включена" } else { "Веб-панель выключена" },
+                            ToastKind::Info,
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if self.settings.web_enabled { "Состояние: включена" } else { "Состояние: выключена" }).color(p.muted).size(12.5));
+                        if self.settings.web_enabled
+                            && ui.button("Открыть в браузере").clicked()
+                            && let Some(server) = &self.web_server
+                        {
+                            vc::platform::open_local_url(&server.url());
+                        }
+                    });
+                    ui.label(RichText::new("Команды терминала: vclient web — включить и открыть; vclient web off — выключить.").color(p.muted).size(12.0).monospace());
+                }
+            });
+            ui.add_space(12.0);
+
             widgets::section_label(ui, p, "О программе");
             widgets::card(ui, p, |ui| {
                 ui.horizontal(|ui| {
