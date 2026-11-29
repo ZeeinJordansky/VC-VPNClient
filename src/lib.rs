@@ -20,6 +20,7 @@ pub mod self_update;
 pub mod singbox_config;
 pub mod storage;
 pub mod subscription;
+pub mod traffic;
 pub mod sysproxy;
 pub mod uri;
 pub mod worldmap;

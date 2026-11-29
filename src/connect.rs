@@ -85,6 +85,8 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         socks_port: settings.socks_port,
         http_port: settings.http_port,
         bypass_lan: settings.bypass_lan,
+        bypass_domains: settings.bypass_domains.clone(),
+        bypass_apps: settings.bypass_apps.clone(),
         log_level: settings.xray_log_level.clone(),
         tun_dns: settings.tun_dns.clone(),
         resolved_ip,
@@ -143,7 +145,7 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         return Err(CANCELLED.into());
     }
     if settings.mode == VpnMode::Proxy && settings.set_system_proxy {
-        match crate::sysproxy::apply(settings.http_port, settings.bypass_lan, &session.backup_path) {
+        match crate::sysproxy::apply(settings.http_port, settings.bypass_lan, &settings.bypass_domains, &session.backup_path) {
             Ok(()) => session.proxy_applied = true,
             Err(e) => {
                 // Без системного прокси VPN всё ещё доступен через локальные порты — не обрываем сеанс.

@@ -158,6 +158,10 @@ pub struct VcApp {
     pub new_sub_url: String,
     pub new_sub_error: Option<String>,
     pub server_filter: String,
+    pub bypass_domain_input: String,
+    pub bypass_app_input: String,
+    pub traffic: vc::traffic::TrafficMeter,
+    next_traffic_sample: Instant,
     pub source_filter: Option<Option<String>>,
     pub sort_by_ping: bool,
     /// Xray, sing-box, mihomo — в порядке `CoreKind::ALL`.
@@ -217,6 +221,10 @@ impl VcApp {
             new_sub_url: String::new(),
             new_sub_error: None,
             server_filter: String::new(),
+            bypass_domain_input: String::new(),
+            bypass_app_input: String::new(),
+            traffic: vc::traffic::TrafficMeter::default(),
+            next_traffic_sample: Instant::now() + Duration::from_secs(1),
             source_filter: None,
             sort_by_ping: false,
             cores: Default::default(),
@@ -389,6 +397,7 @@ impl VcApp {
     }
 
     pub fn disconnect(&mut self) {
+        self.traffic.stop();
         if let Conn::Connected(mut s) = std::mem::replace(&mut self.conn, Conn::Idle) {
             s.shutdown();
             self.ip.token += 1;
@@ -807,6 +816,7 @@ impl VcApp {
                 Event::Connected(result) => {
                     let cancel = matches!(&self.conn, Conn::Connecting { cancel } if cancel.load(Ordering::SeqCst));
                     self.conn = Conn::Idle;
+                    self.traffic.stop();
                     match result {
                         Ok(mut s) => {
                             if cancel || self.close_requested {
@@ -816,6 +826,10 @@ impl VcApp {
                                     self.toast(note, ToastKind::Info);
                                 }
                                 self.conn = Conn::Connected(Box::new(s));
+                                if let Err(error) = self.traffic.start() {
+                                    log::debug!("Счётчики сетевых адаптеров недоступны: {error}");
+                                }
+                                self.next_traffic_sample = Instant::now() + Duration::from_secs(1);
                                 self.ip.token += 1;
                                 self.ip.vpn = None;
                                 if self.settings.show_ip_info {
@@ -1353,6 +1367,7 @@ impl VcApp {
                 log::error!("{reason}");
                 s.shutdown();
                 self.conn = Conn::Idle;
+                self.traffic.stop();
                 self.last_error = Some(reason);
                 self.ip.token += 1;
                 self.ip.vpn = None;
@@ -1366,6 +1381,11 @@ impl VcApp {
             }
         }
         let now = Instant::now();
+        if self.is_connected() && self.traffic.is_active() && now >= self.next_traffic_sample {
+            let _ = self.traffic.sample();
+            let interval = if self.page == Page::Home { 1 } else { 5 };
+            self.next_traffic_sample = now + Duration::from_secs(interval);
+        }
         self.toasts.retain(|t| t.until > now);
         if let Some(next) = self.toasts.iter().map(|t| t.until).min() {
             ctx.request_repaint_after(next.saturating_duration_since(now));

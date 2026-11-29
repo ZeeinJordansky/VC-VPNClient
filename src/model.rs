@@ -4,6 +4,7 @@
 //! продолжали читаться после добавления новых полей.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -385,6 +386,10 @@ pub struct Settings {
     pub http_port: u16,
     pub set_system_proxy: bool,
     pub bypass_lan: bool,
+    /// Домены, которые должны открываться напрямую, минуя VPN.
+    pub bypass_domains: Vec<String>,
+    /// Имена процессов или абсолютные пути к EXE для прямого подключения в TUN.
+    pub bypass_apps: Vec<String>,
     pub tun_dns: String,
     pub xray_log_level: String,
     pub ping_timeout_ms: u64,
@@ -425,6 +430,8 @@ impl Default for Settings {
             http_port: 10809,
             set_system_proxy: true,
             bypass_lan: true,
+            bypass_domains: Vec::new(),
+            bypass_apps: Vec::new(),
             tun_dns: "1.1.1.1".into(),
             xray_log_level: "warning".into(),
             ping_timeout_ms: 3000,
@@ -442,12 +449,112 @@ impl Default for Settings {
             ping_mode_manual: false,
             web_enabled: false,
             accent_color: AccentColor::Mint,
-            custom_window_frame: false,
+            custom_window_frame: true,
         }
     }
 }
 
 pub const SUB_UPDATE_MAX_HOURS: u32 = 168;
+pub const MAX_BYPASS_DOMAINS: usize = 64;
+pub const MAX_BYPASS_APPS: usize = 32;
+
+/// Приводит введённый адрес или URL к доменному имени для правил маршрутизации.
+pub fn normalize_bypass_domain(input: &str) -> Option<String> {
+    let value = input.trim();
+    if value.is_empty() || value.len() > 1024 {
+        return None;
+    }
+
+    let value = value.strip_prefix("*.").unwrap_or(value).trim_start_matches('.');
+    let value = value.replace("://*.", "://");
+    let candidate = if value.contains("://") {
+        value
+    } else {
+        format!("https://{value}")
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() || host.len() > 253 || !host.contains('.') {
+        return None;
+    }
+    if host.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return None;
+    }
+    Some(host)
+}
+
+/// Разрешает только имя EXE или абсолютный Windows-путь к исполняемому файлу.
+pub fn normalize_bypass_app(input: &str) -> Option<String> {
+    let value = input.trim();
+    if value.is_empty()
+        || value.len() > 512
+        || value.contains(',')
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    let normalized = value.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let absolute_windows_path = (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/')
+        || normalized.starts_with("//");
+
+    if absolute_windows_path {
+        if !normalized.to_ascii_lowercase().ends_with(".exe")
+            || normalized.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        return Some(value.to_string());
+    }
+
+    if value.contains('/') || value.contains('\\') || !value.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    if !value.chars().all(|character| {
+        character.is_alphanumeric() || matches!(character, '.' | '_' | '-' | ' ')
+    }) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn normalize_unique_list(
+    values: &[String],
+    limit: usize,
+    normalize: fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for value in values {
+        let Some(value) = normalize(value) else {
+            continue;
+        };
+        if seen.insert(value.to_ascii_lowercase()) {
+            result.push(value);
+            if result.len() == limit {
+                break;
+            }
+        }
+    }
+    result
+}
 
 pub const LOG_LEVELS: [&str; 5] = ["debug", "info", "warning", "error", "none"];
 
@@ -474,6 +581,8 @@ impl Settings {
         if self.tun_dns.trim().parse::<std::net::IpAddr>().is_err() {
             self.tun_dns = "1.1.1.1".into();
         }
+        self.bypass_domains = normalize_unique_list(&self.bypass_domains, MAX_BYPASS_DOMAINS, normalize_bypass_domain);
+        self.bypass_apps = normalize_unique_list(&self.bypass_apps, MAX_BYPASS_APPS, normalize_bypass_app);
     }
 }
 
@@ -583,4 +692,44 @@ mod tests {
         assert!(s.core_fallback);
         assert_eq!(s.sub_update_hours, 12);
     }
+    #[test]
+    fn bypass_domains_are_normalized_and_validated() {
+        assert_eq!(
+            normalize_bypass_domain(" https://*.Example.com/path "),
+            Some("example.com".into())
+        );
+        assert_eq!(normalize_bypass_domain("192.168.1.1"), None);
+        assert_eq!(normalize_bypass_domain("ftp://example.com"), None);
+        assert_eq!(normalize_bypass_domain("https://user:pass@example.com"), None);
+    }
+
+    #[test]
+    fn bypass_apps_accept_exe_names_and_absolute_windows_paths() {
+        assert_eq!(normalize_bypass_app("chrome.exe"), Some("chrome.exe".into()));
+        assert_eq!(
+            normalize_bypass_app(r"C:\Program Files\Browser\browser.exe"),
+            Some(r"C:\Program Files\Browser\browser.exe".into())
+        );
+        assert_eq!(normalize_bypass_app("../browser.exe"), None);
+        assert_eq!(normalize_bypass_app("browser.exe,other.exe"), None);
+    }
+
+    #[test]
+    fn settings_sanitize_bypass_lists_and_remove_duplicates() {
+        let mut settings = Settings::default();
+        settings.bypass_domains = vec![
+            "EXAMPLE.com".into(),
+            "https://example.com/path".into(),
+            "invalid".into(),
+        ];
+        settings.bypass_apps = vec![
+            "chrome.exe".into(),
+            "chrome.exe".into(),
+            "relative\\browser.exe".into(),
+        ];
+        settings.sanitize();
+        assert_eq!(settings.bypass_domains, vec!["example.com"]);
+        assert_eq!(settings.bypass_apps, vec!["chrome.exe"]);
+    }
+
 }

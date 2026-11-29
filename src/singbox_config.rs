@@ -283,6 +283,35 @@ pub fn build(server: &Server, opts: &BuildOptions) -> Value {
             dns_servers.insert(0, json!({ "type": "udp", "tag": "remote", "server": opts.tun_dns, "detour": "proxy" }));
         }
     }
+    if !opts.bypass_domains.is_empty() {
+        rules.push(json!({
+            "domain_suffix": opts.bypass_domains,
+            "action": "route",
+            "outbound": "direct"
+        }));
+    }
+    if opts.mode == VpnMode::Tun && !opts.bypass_apps.is_empty() {
+        let process_paths: Vec<&String> = opts.bypass_apps.iter()
+            .filter(|app| app.contains('/') || app.contains('\\'))
+            .collect();
+        let process_names: Vec<&String> = opts.bypass_apps.iter()
+            .filter(|app| !app.contains('/') && !app.contains('\\'))
+            .collect();
+        if !process_paths.is_empty() {
+            rules.push(json!({
+                "process_path": process_paths,
+                "action": "route",
+                "outbound": "direct"
+            }));
+        }
+        if !process_names.is_empty() {
+            rules.push(json!({
+                "process_name": process_names,
+                "action": "route",
+                "outbound": "direct"
+            }));
+        }
+    }
     if opts.bypass_lan {
         rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
     }
@@ -356,6 +385,8 @@ mod tests {
             socks_port: 1,
             http_port: 2,
             bypass_lan: true,
+            bypass_domains: Vec::new(),
+            bypass_apps: Vec::new(),
             log_level: "warning".into(),
             tun_dns: "1.1.1.1".into(),
             resolved_ip: None,
@@ -364,4 +395,28 @@ mod tests {
         assert_eq!(cfg["endpoints"][0]["tag"], "proxy");
         assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 1);
     }
+    #[test]
+    fn tun_routes_domains_and_processes_directly() {
+        let server = parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=ws#bypass").unwrap();
+        let options = BuildOptions {
+            mode: VpnMode::Tun,
+            socks_port: 10808,
+            http_port: 10809,
+            bypass_lan: false,
+            bypass_domains: vec!["example.org".into()],
+            bypass_apps: vec!["C:/Apps/browser.exe".into(), "worker.exe".into()],
+            log_level: "warning".into(),
+            tun_dns: "1.1.1.1".into(),
+            resolved_ip: None,
+        };
+        let config = build(&server, &options);
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[1]["domain_suffix"][0], "example.org");
+        assert_eq!(rules[1]["outbound"], "direct");
+        assert_eq!(rules[2]["process_path"][0], "C:/Apps/browser.exe");
+        assert_eq!(rules[2]["outbound"], "direct");
+        assert_eq!(rules[3]["process_name"][0], "worker.exe");
+        assert_eq!(rules[3]["outbound"], "direct");
+    }
+
 }

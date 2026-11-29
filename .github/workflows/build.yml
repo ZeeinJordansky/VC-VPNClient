@@ -79,7 +79,18 @@ jobs:
           Copy-Item target/release/vclient.exe dist/vclient.exe
           Copy-Item target/release/VCupdater.exe dist/VCupdater.exe
           Copy-Item target/release/VCuninstall.exe dist/VCuninstall.exe
-          # Суммы для автообновления VC (формат sha256sum).
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test and pack vclient-web
+        shell: pwsh
+        run: |
+          npm install --prefix packages/vclient-web --no-audit --no-fund
+          npm test --prefix packages/vclient-web
+          npm pack ./packages/vclient-web --pack-destination ./dist
+          # Контрольные суммы охватывают и npm-пакет, и все исполняемые файлы релиза.
           $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
           [IO.File]::WriteAllText("dist/SHA256SUMS.txt", ($sums -join "`n") + "`n")
           Get-ChildItem dist | Format-Table Name, Length
@@ -93,6 +104,7 @@ jobs:
             dist/VCupdater.exe
             dist/VCuninstall.exe
             dist/*.zip
+            dist/*.tgz
             dist/SHA256SUMS.txt
 
       - name: GitHub Release
@@ -102,9 +114,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          $npmPackage = Get-ChildItem dist/*.tgz | Select-Object -First 1
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:GITHUB_REF_NAME.Substring(8) }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --target $env:GITHUB_SHA --title "VC - VPNClient $tag" --notes-file RELEASE_NOTES.md
           }
-          gh release upload $tag dist/VC.exe dist/vclient.exe dist/VCupdater.exe dist/VCuninstall.exe $zip.FullName dist/SHA256SUMS.txt --clobber
+          gh release upload $tag dist/VC.exe dist/vclient.exe dist/VCupdater.exe dist/VCuninstall.exe $zip.FullName $npmPackage.FullName dist/SHA256SUMS.txt --clobber

@@ -33,6 +33,8 @@ pub struct BuildOptions {
     pub socks_port: u16,
     pub http_port: u16,
     pub bypass_lan: bool,
+    pub bypass_domains: Vec<String>,
+    pub bypass_apps: Vec<String>,
     pub log_level: String,
     pub tun_dns: String,
     /// В режиме TUN адрес сервера заранее разрешается в IP, чтобы ядру не
@@ -88,6 +90,16 @@ pub fn build(server: &Server, opts: &BuildOptions) -> Value {
             }));
             rules.push(json!({ "type": "field", "inboundTag": ["tun"], "port": "53", "outboundTag": "dns-out" }));
         }
+    }
+    if !opts.bypass_domains.is_empty() {
+        let domains: Vec<String> = opts.bypass_domains.iter().map(|domain| format!("domain:{domain}")).collect();
+        rules.push(json!({ "type": "field", "domain": domains, "outboundTag": "direct" }));
+    }
+    if opts.mode == VpnMode::Tun && !opts.bypass_apps.is_empty() {
+        let processes: Vec<String> = opts.bypass_apps.iter()
+            .map(|app| app.replace('\\', "/"))
+            .collect();
+        rules.push(json!({ "type": "field", "process": processes, "outboundTag": "direct" }));
     }
     if opts.bypass_lan {
         rules.push(json!({ "type": "field", "ip": PRIVATE_CIDRS, "outboundTag": "direct" }));
@@ -325,7 +337,7 @@ mod tests {
     const WG: &str = "cH8Ff5lLXhl9VtHx6SPBxPCpkoe5yBdrzGJvjwwsuEY%3D";
 
     fn opts(mode: VpnMode, ip: Option<IpAddr>) -> BuildOptions {
-        BuildOptions { mode, socks_port: 10808, http_port: 10809, bypass_lan: true, log_level: "warning".into(), tun_dns: "1.1.1.1".into(), resolved_ip: ip }
+        BuildOptions { mode, socks_port: 10808, http_port: 10809, bypass_lan: true, bypass_domains: Vec::new(), bypass_apps: Vec::new(), log_level: "warning".into(), tun_dns: "1.1.1.1".into(), resolved_ip: ip }
     }
 
     fn sample_links() -> Vec<String> {
@@ -410,4 +422,20 @@ mod tests {
         assert!(text.contains("Configuration OK"), "probe: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn tun_routes_configured_domains_and_processes_directly() {
+        let server = parse_link(&format!("vless://{UUID}@example.com:443?security=tls&type=ws#bypass")).unwrap();
+        let mut options = opts(VpnMode::Tun, None);
+        options.bypass_domains = vec!["example.org".into()];
+        options.bypass_apps = vec!["C:/Apps/browser.exe".into(), "worker.exe".into()];
+        let config = build(&server, &options);
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["outboundTag"], "dns-out");
+        assert_eq!(rules[1]["domain"][0], "domain:example.org");
+        assert_eq!(rules[1]["outboundTag"], "direct");
+        assert_eq!(rules[2]["process"][0], "C:/Apps/browser.exe");
+        assert_eq!(rules[2]["process"][1], "worker.exe");
+        assert_eq!(rules[2]["outboundTag"], "direct");
+    }
+
 }

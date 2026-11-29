@@ -7,6 +7,7 @@
 - Запуск: Windows 10 или 11, 64-бит (x86_64).
 - Сборка: Windows (MSVC) — основной способ, им же собирает CI. Кросс-сборка с Linux через `x86_64-pc-windows-gnu` (MinGW) тоже проверена.
 - Для разработки и тестов логики подходит Linux. Windows-функции там отключены.
+- Для сборки и тестирования TypeScript-пакета `vclient-web`: Node.js 18.18+ и npm 9+. Для обычного запуска требуется Node.js 18.18+ и работающий VC на том же компьютере.
 
 ## Быстрый старт для пользователя (без сборки)
 
@@ -142,10 +143,57 @@ Workflow `.github/workflows/build.yml` на `windows-latest`:
 
 1. скачивает Xray-core версии из `XRAY_VERSION` и проверяет SHA2-256;
 2. запускает тесты с настоящим `xray.exe` и Clippy;
-3. собирает четыре EXE, ZIP-комплект и `SHA256SUMS.txt`;
-4. публикует ZIP и EXE в Actions artifacts; для тега `v*` или release-ветки `release-v*` создаёт GitHub Release и прикладывает файлы.
+3. собирает четыре EXE и ZIP-комплект;
+4. собирает, проверяет и упаковывает `vclient-web` в npm tarball;
+5. формирует `SHA256SUMS.txt` и публикует ZIP, EXE, npm tarball и контрольные суммы в Actions artifacts; для тега `v*` или release-ветки `release-v*` создаёт GitHub Release и прикладывает файлы.
 
 Автообновление приложения использует `VC.exe` и строку его SHA-256 из `SHA256SUMS.txt`. Суммы остальных файлов предназначены для проверки загрузки комплекта.
+
+## TypeScript-пакет vclient-web
+
+В релизе VC 0.4.0 доступен отдельный npm-пакет `vclient-web` — TypeScript SDK и CLI для локального API. Скачайте `vclient-web-0.4.0.tgz` из Assets релиза и установите:
+
+```bash
+npm install --global ./vclient-web-0.4.0.tgz
+vclient-web --help
+```
+
+Команды CLI:
+
+```bash
+vclient-web web
+vclient-web web off
+vclient-web status
+vclient-web connect
+vclient-web disconnect
+vclient-web ping
+vclient-web select <server-id>
+vclient-web import "vless://..."
+```
+
+SDK в TypeScript:
+
+```typescript
+import { VClientWebClient } from "vclient-web";
+
+const vc = new VClientWebClient();
+const state = await vc.state();
+console.log(state.connection, state.current_server);
+
+await vc.connect();
+await vc.ping();
+await vc.disconnect();
+```
+
+Сборка и тестирование пакета из корня репозитория:
+
+```bash
+npm install --prefix packages/vclient-web
+npm test --prefix packages/vclient-web
+npm pack ./packages/vclient-web --pack-destination ./dist
+```
+
+Пакет читает локальный `web-control.json` VC и обращается только к `127.0.0.1`. Сам VC должен быть запущен. Файл содержит bearer-ключ доступа — не публикуйте его и не добавляйте в репозиторий. Дополнительные примеры и параметры — в [packages/vclient-web/README.md](packages/vclient-web/README.md).
 
 ## Устранение неполадок
 

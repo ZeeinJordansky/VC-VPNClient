@@ -1,6 +1,6 @@
 [package]
 name = "vc"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "VC - VPNClient: VPN-клиент для Windows на базе Xray-core"
 license = "MIT"
@@ -42,7 +42,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 getrandom = "0.4.3"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Networking_WinInet", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Networking_WinInet", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 winreg = "0.56.0"
 
 [build-dependencies]

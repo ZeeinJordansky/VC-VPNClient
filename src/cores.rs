@@ -445,6 +445,8 @@ mod tests {
                         socks_port: 10808,
                         http_port: 10809,
                         bypass_lan: true,
+                        bypass_domains: Vec::new(),
+                        bypass_apps: Vec::new(),
                         log_level: "warning".into(),
                         tun_dns: "1.1.1.1".into(),
                         resolved_ip: ip,

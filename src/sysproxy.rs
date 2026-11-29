@@ -15,14 +15,22 @@ pub struct ProxyBackup {
     pub auto_config_url: Option<String>,
 }
 
-pub fn bypass_list(bypass_lan: bool) -> String {
-    let mut list = vec!["localhost", "127.*", "[::1]"];
+pub fn bypass_list(bypass_lan: bool, bypass_domains: &[String]) -> String {
+    let mut list = vec!["localhost".to_string(), "127.*".to_string(), "[::1]".to_string()];
     if bypass_lan {
-        list.extend(["10.*", "192.168.*", "169.254.*"]);
-        list.extend(["172.16.*", "172.17.*", "172.18.*", "172.19.*", "172.20.*", "172.21.*", "172.22.*", "172.23.*"]);
-        list.extend(["172.24.*", "172.25.*", "172.26.*", "172.27.*", "172.28.*", "172.29.*", "172.30.*", "172.31.*"]);
+        list.extend(["10.*", "192.168.*", "169.254.*"].into_iter().map(str::to_string));
+        list.extend([
+            "172.16.*", "172.17.*", "172.18.*", "172.19.*", "172.20.*", "172.21.*", "172.22.*", "172.23.*",
+            "172.24.*", "172.25.*", "172.26.*", "172.27.*", "172.28.*", "172.29.*", "172.30.*", "172.31.*",
+        ].into_iter().map(str::to_string));
     }
-    list.push("<local>");
+    for domain in bypass_domains {
+        if let Some(domain) = crate::model::normalize_bypass_domain(domain) {
+            list.push(domain.clone());
+            list.push(format!("*.{domain}"));
+        }
+    }
+    list.push("<local>".into());
     list.join(";")
 }
 
@@ -93,7 +101,7 @@ mod imp {
 }
 
 /// Включает системный прокси на `127.0.0.1:http_port`.
-pub fn apply(http_port: u16, bypass_lan: bool, backup_path: &Path) -> Result<(), String> {
+pub fn apply(http_port: u16, bypass_lan: bool, bypass_domains: &[String], backup_path: &Path) -> Result<(), String> {
     // Если резервная копия уже есть (прошлый сеанс не успел восстановить), не
     // перезаписываем её нашими же значениями — иначе исходные настройки потеряются.
     if !backup_path.exists() {
@@ -103,7 +111,7 @@ pub fn apply(http_port: u16, bypass_lan: bool, backup_path: &Path) -> Result<(),
     imp::write(&ProxyBackup {
         enable: 1,
         server: Some(format!("127.0.0.1:{http_port}")),
-        override_list: Some(bypass_list(bypass_lan)),
+        override_list: Some(bypass_list(bypass_lan, bypass_domains)),
         auto_config_url: None,
     })
 }
@@ -124,9 +132,11 @@ mod tests {
 
     #[test]
     fn bypass_contains_local() {
-        assert!(bypass_list(false).ends_with("<local>"));
-        assert!(bypass_list(true).contains("192.168.*"));
-        assert!(!bypass_list(false).contains("192.168.*"));
+        assert!(bypass_list(false, &[]).ends_with("<local>"));
+        assert!(bypass_list(true, &[]).contains("192.168.*"));
+        assert!(!bypass_list(false, &[]).contains("192.168.*"));
+        assert!(bypass_list(false, &["example.com".into()]).contains("example.com;*.example.com"));
+        assert!(!bypass_list(false, &["example.com;evil.org".into()]).contains("evil.org"));
     }
 
     #[test]

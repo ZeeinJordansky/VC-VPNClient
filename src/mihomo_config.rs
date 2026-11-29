@@ -336,6 +336,22 @@ fn base(level: &str) -> Map<String, Value> {
 pub fn build(server: &Server, opts: &BuildOptions) -> Value {
     let mut cfg = base(&opts.log_level);
     let mut rules: Vec<String> = Vec::new();
+    for domain in &opts.bypass_domains {
+        rules.push(format!("DOMAIN-SUFFIX,{domain},DIRECT"));
+    }
+    if opts.mode == VpnMode::Tun {
+        for app in &opts.bypass_apps {
+            let rule = if app.contains('/') || app.contains('\\') {
+                format!("PROCESS-PATH,{app},DIRECT")
+            } else {
+                format!("PROCESS-NAME,{app},DIRECT")
+            };
+            rules.push(rule);
+        }
+        if !opts.bypass_apps.is_empty() {
+            cfg.insert("find-process-mode".into(), json!("strict"));
+        }
+    }
     if opts.bypass_lan {
         for cidr in PRIVATE_CIDRS {
             let kind = if cidr.contains(':') { "IP-CIDR6" } else { "IP-CIDR" };
@@ -411,4 +427,26 @@ mod tests {
         assert_eq!(o, json!({ "mode": "websocket", "tls": true, "host": "a.com", "path": "/x" }));
         assert!(ss_plugin("", "").is_none());
     }
+    #[test]
+    fn tun_bypass_rules_precede_lan_and_default_routes() {
+        let server = parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=ws#bypass").unwrap();
+        let options = BuildOptions {
+            mode: VpnMode::Tun,
+            socks_port: 10808,
+            http_port: 10809,
+            bypass_lan: false,
+            bypass_domains: vec!["example.org".into()],
+            bypass_apps: vec!["C:/Apps/browser.exe".into(), "worker.exe".into()],
+            log_level: "warning".into(),
+            tun_dns: "1.1.1.1".into(),
+            resolved_ip: None,
+        };
+        let config = build(&server, &options);
+        let rules = config["rules"].as_array().unwrap();
+        assert_eq!(rules[0], "DOMAIN-SUFFIX,example.org,DIRECT");
+        assert_eq!(rules[1], "PROCESS-PATH,C:/Apps/browser.exe,DIRECT");
+        assert_eq!(rules[2], "PROCESS-NAME,worker.exe,DIRECT");
+        assert_eq!(rules[3], "MATCH,proxy");
+    }
+
 }

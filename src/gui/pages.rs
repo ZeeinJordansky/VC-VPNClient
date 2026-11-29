@@ -4,7 +4,7 @@ use super::app::{AppUpdate, Conn, Dialog, LogKind, Page, PingState, ToastKind, V
 use super::netmap;
 use super::theme::{self, Palette, strong};
 use super::widgets::{self, Icon, PowerState};
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
 use vc::cores::Choice;
 use vc::model::{CoreKind, LOG_LEVELS, PingMode, Theme, VpnMode};
 
@@ -69,9 +69,10 @@ impl VcApp {
 
     fn custom_titlebar(&mut self, root_ui: &mut Ui, p: &Palette) {
         egui::Panel::top("vc-custom-titlebar")
-            .exact_size(38.0)
+            .exact_size(40.0)
             .frame(egui::Frame::new().fill(p.sidebar).stroke(Stroke::new(1.0, p.border)))
             .show(root_ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
                     if let Some(logo) = &self.logo {
@@ -79,22 +80,37 @@ impl VcApp {
                     }
                     ui.label(RichText::new("VC — VPNClient").font(strong(13.0)).color(p.text));
 
-                    let drag_width = (ui.available_width() - 136.0).max(0.0);
-                    let (_, rect) = ui.allocate_space(vec2(drag_width, 28.0));
+                    let drag_width = (ui.available_width() - 128.0).max(0.0);
+                    let (_, rect) = ui.allocate_space(vec2(drag_width, 30.0));
                     let drag = ui.interact(rect, ui.scope_id().with("window-drag"), Sense::click_and_drag());
                     if drag.drag_started() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
-
-                    if ui.button("×").on_hover_text("Закрыть").clicked() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
-                    if ui.button(if maximized { "❐" } else { "□" }).on_hover_text(if maximized { "Восстановить" } else { "Развернуть" }).clicked() {
+                    if drag.double_clicked() {
+                        let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     }
-                    if ui.button("—").on_hover_text("Свернуть").clicked() {
+
+                    let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
+                    if ui.add_sized([38.0, 30.0], egui::Button::new("—"))
+                        .on_hover_text("Свернуть")
+                        .clicked()
+                    {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    if ui.add_sized([38.0, 30.0], egui::Button::new(if maximized { "❐" } else { "□" }))
+                        .on_hover_text(if maximized { "Восстановить" } else { "Развернуть" })
+                        .clicked()
+                    {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    let close = ui.add_sized([42.0, 30.0], egui::Button::new("×")).on_hover_text("Закрыть");
+                    if close.hovered() {
+                        ui.painter().rect_filled(close.rect, 5.0, p.danger_soft);
+                        ui.painter().text(close.rect.center(), Align2::CENTER_CENTER, "×", strong(18.0), p.danger);
+                    }
+                    if close.clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
             });
@@ -458,6 +474,31 @@ impl VcApp {
         if refresh {
             self.refresh_ip();
         }
+        let traffic = self.traffic.totals();
+        let traffic_active = self.traffic.is_active();
+        let connected = self.is_connected();
+        widgets::card(ui, p, |ui| {
+            ui.label(RichText::new("Сетевой трафик").font(strong(15.0)).color(p.text));
+            ui.add_space(4.0);
+            ui.columns(2, |columns| {
+                columns[0].vertical(|ui| {
+                    ui.label(RichText::new("Входящий").size(12.0).color(p.muted));
+                    ui.label(RichText::new(vc::traffic::format_bytes(traffic.received_bytes)).font(strong(17.0)).color(p.text));
+                });
+                columns[1].vertical(|ui| {
+                    ui.label(RichText::new("Исходящий").size(12.0).color(p.muted));
+                    ui.label(RichText::new(vc::traffic::format_bytes(traffic.sent_bytes)).font(strong(17.0)).color(p.text));
+                });
+            });
+            let note = if traffic_active {
+                "Сумма по активным Ethernet/Wi-Fi адаптерам с момента подключения."
+            } else if connected {
+                "Счётчики сетевых адаптеров недоступны."
+            } else {
+                "Измерение начнётся после подключения VPN."
+            };
+            ui.label(RichText::new(note).size(11.5).color(p.muted));
+        });
         if let Some(ip) = copy {
             self.copy_to_clipboard(&ip, "IP-адрес");
         }
@@ -852,6 +893,105 @@ impl VcApp {
                     ui.label(RichText::new("SOCKS- и HTTP-порт должны различаться.").color(p.danger).size(12.5));
                 }
             });
+            ui.add_space(12.0);
+
+            widgets::section_label(ui, p, "Исключения VPN");
+            let mut add_domain = false;
+            let mut remove_domain = None;
+            let mut add_app = false;
+            let mut remove_app = None;
+            let domains = self.settings.bypass_domains.clone();
+            let apps = self.settings.bypass_apps.clone();
+            widgets::card(ui, p, |ui| {
+                ui.label(RichText::new("Сайты из списка будут открываться напрямую, не используя VPN. Можно указать домен или полный URL.").color(p.muted).size(12.5));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.bypass_domain_input).hint_text("example.com или https://example.com").desired_width(280.0));
+                    if ui.add_enabled(
+                        self.settings.bypass_domains.len() < vc::model::MAX_BYPASS_DOMAINS,
+                        egui::Button::new("Добавить"),
+                    ).clicked() {
+                        add_domain = true;
+                    }
+                });
+                for (index, domain) in domains.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(domain).monospace().color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Удалить").clicked() {
+                                remove_domain = Some(index);
+                            }
+                        });
+                    });
+                }
+                if domains.is_empty() {
+                    ui.label(RichText::new("Нет исключённых сайтов.").size(12.0).color(p.muted));
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(RichText::new("Приложения исключаются из VPN в режиме «Весь трафик» (TUN). Укажите имя EXE или полный путь к файлу.").color(p.muted).size(12.5));
+                if self.settings.mode == VpnMode::Proxy {
+                    ui.label(RichText::new("Переключите режим на «Весь трафик», чтобы использовать исключения приложений.").color(p.warn).size(12.0));
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.bypass_app_input).hint_text("chrome.exe или C:\\Apps\\browser.exe").desired_width(280.0));
+                    if ui.add_enabled(
+                        self.settings.bypass_apps.len() < vc::model::MAX_BYPASS_APPS,
+                        egui::Button::new("Добавить"),
+                    ).clicked() {
+                        add_app = true;
+                    }
+                });
+                for (index, app) in apps.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(app).monospace().color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Удалить").clicked() {
+                                remove_app = Some(index);
+                            }
+                        });
+                    });
+                }
+                if apps.is_empty() {
+                    ui.label(RichText::new("Нет исключённых приложений.").size(12.0).color(p.muted));
+                }
+            });
+            if add_domain {
+                match vc::model::normalize_bypass_domain(&self.bypass_domain_input) {
+                    Some(domain) if self.settings.bypass_domains.iter().any(|item| item == &domain) => {
+                        self.toast("Этот сайт уже добавлен", ToastKind::Info);
+                    }
+                    Some(domain) => {
+                        self.settings.bypass_domains.push(domain);
+                        self.bypass_domain_input.clear();
+                    }
+                    None => self.toast("Введите корректный домен или URL", ToastKind::Error),
+                }
+            }
+            if let Some(index) = remove_domain {
+                if index < self.settings.bypass_domains.len() {
+                    self.settings.bypass_domains.remove(index);
+                }
+            }
+            if add_app {
+                match vc::model::normalize_bypass_app(&self.bypass_app_input) {
+                    Some(app) if self.settings.bypass_apps.iter().any(|item| item.eq_ignore_ascii_case(&app)) => {
+                        self.toast("Это приложение уже добавлено", ToastKind::Info);
+                    }
+                    Some(app) => {
+                        self.settings.bypass_apps.push(app);
+                        self.bypass_app_input.clear();
+                    }
+                    None => self.toast("Укажите имя EXE или полный путь к EXE", ToastKind::Error),
+                }
+            }
+            if let Some(index) = remove_app {
+                if index < self.settings.bypass_apps.len() {
+                    self.settings.bypass_apps.remove(index);
+                }
+            }
             ui.add_space(12.0);
 
             widgets::section_label(ui, p, "IP-адреса");
