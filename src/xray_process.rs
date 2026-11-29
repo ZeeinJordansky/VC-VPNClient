@@ -26,16 +26,21 @@ fn hidden(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Ищет ядро: сначала в папке данных, затем рядом с VC.exe (поставка в архиве).
-pub fn locate(core_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![core_dir.join(XRAY_EXE)];
+/// Папки, где VC ищет ядро: папка данных, затем core рядом с VC.exe и сама папка VC.exe.
+pub fn core_dirs(core_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![core_dir.to_path_buf()];
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("core").join(XRAY_EXE));
-        candidates.push(dir.join(XRAY_EXE));
+        dirs.push(dir.join("core"));
+        dirs.push(dir.to_path_buf());
     }
-    candidates.into_iter().find(|p| p.is_file())
+    dirs
+}
+
+/// Ищет ядро: сначала в папке данных, затем рядом с VC.exe (поставка в архиве).
+pub fn locate(core_dir: &Path) -> Option<PathBuf> {
+    core_dirs(core_dir).into_iter().map(|d| d.join(XRAY_EXE)).find(|p| p.is_file())
 }
 
 /// `Xray 26.11.9 (...)` → `26.11.9`.
@@ -114,6 +119,10 @@ pub struct XrayProcess {
 }
 
 impl XrayProcess {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Запускает ядро. Предыдущий журнал сохраняется как `xray.prev.log`.
     pub fn start(xray: &Path, config: &Path, log_path: &Path) -> Result<XrayProcess, String> {
         if let Some(parent) = log_path.parent() {

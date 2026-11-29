@@ -1,6 +1,7 @@
 //! Графический интерфейс VC на egui/eframe.
 
 pub mod app;
+pub mod netmap;
 pub mod pages;
 pub mod theme;
 pub mod widgets;

@@ -1,6 +1,7 @@
 //! Отрисовка страниц, диалогов и уведомлений.
 
-use super::app::{Conn, Dialog, LogKind, Page, PingState, ToastKind, VcApp};
+use super::app::{AppUpdate, Conn, Dialog, LogKind, Page, PingState, ToastKind, VcApp};
+use super::netmap;
 use super::theme::{self, Palette, strong};
 use super::widgets::{self, Icon, PowerState};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
@@ -51,6 +52,7 @@ impl VcApp {
             self.save_settings_if_changed();
         }
         self.watch_session(ui.ctx());
+        self.auto_tasks(ui.ctx());
         if self.close_requested {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -121,100 +123,301 @@ impl VcApp {
     // ---------------- Подключение ----------------
 
     fn page_home(&mut self, ui: &mut Ui, p: &Palette) {
-        widgets::page_header(ui, p, "Подключение", "Включение VPN и выбор режима работы");
+        widgets::page_header(ui, p, "Подключение", "Включение VPN, режим работы и сетевая карта");
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.home_banners(ui, p);
+            ui.add_space(4.0);
+            let avail = ui.available_width();
+            if avail >= 640.0 {
+                let gap = 18.0;
+                let left_w = (avail * 0.40).clamp(260.0, 330.0);
+                let right_w = avail - left_w - gap;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Center), |ui| {
+                        ui.set_width(left_w);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space(8.0);
+                        self.home_power(ui, p);
+                    });
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(right_w);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        self.home_network(ui, p);
+                    });
+                });
+            } else {
+                ui.vertical_centered(|ui| self.home_power(ui, p));
+                ui.add_space(14.0);
+                self.home_network(ui, p);
+            }
+            ui.add_space(16.0);
+            self.home_server(ui, p);
+        });
+    }
 
+    fn home_banners(&mut self, ui: &mut Ui, p: &Palette) {
         if let Some(err) = self.last_error.clone()
             && widgets::banner(ui, p.danger_soft, p.danger, &err)
         {
             self.last_error = None;
         }
-        if self.core_path.is_none() {
+        let notice = |ui: &mut Ui, edge: Color32, add: &mut dyn FnMut(&mut Ui)| {
             egui::Frame::new()
                 .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.6)))
+                .stroke(Stroke::new(1.0, edge.gamma_multiply(0.6)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Ядро Xray не установлено. Оно нужно для подключения.").color(p.warn));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.core_install_button(ui, p));
-                    });
+                    ui.horizontal(|ui| add(ui));
                 });
             ui.add_space(8.0);
+        };
+        let mut restart = false;
+        let mut open_page: Option<String> = None;
+        let mut retry: Option<vc::self_update::Release> = None;
+        match &self.app_update {
+            AppUpdate::Ready(rel) => notice(ui, p.accent, &mut |ui| {
+                ui.label(RichText::new(format!("Загружена версия VC {}. Она установится при перезапуске.", rel.version)).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::primary_button(ui, p, "Перезапустить сейчас").clicked() {
+                        restart = true;
+                    }
+                });
+            }),
+            AppUpdate::Available(rel, err) => notice(ui, p.warn, &mut |ui| {
+                let text = match err {
+                    Some(e) => format!("Доступна версия VC {}, но загрузить её не удалось: {e}", rel.version),
+                    None => format!("Доступна версия VC {}.", rel.version),
+                };
+                ui.add(egui::Label::new(RichText::new(text).color(p.warn)).wrap_mode(egui::TextWrapMode::Truncate));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::small_button(ui, "Страница релиза").clicked() {
+                        open_page = Some(rel.page_url.clone());
+                    }
+                    if cfg!(windows) && widgets::small_button(ui, "Повторить").clicked() {
+                        retry = Some(rel.clone());
+                    }
+                });
+            }),
+            _ => {}
         }
-        if self.settings.mode == VpnMode::Tun && !self.is_admin {
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.6)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Для режима «Весь трафик» нужны права администратора.").color(p.warn));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::small_button(ui, "Перезапустить от имени администратора").clicked() {
-                                self.restart_as_admin();
-                            }
-                        });
-                    });
-                });
-            ui.add_space(8.0);
+        if restart {
+            self.restart_to_update();
+        }
+        if let Some(url) = open_page {
+            vc::platform::open_url(&url);
+        }
+        if let Some(rel) = retry {
+            self.download_update(rel);
         }
 
-        ui.add_space(10.0);
+        if self.core_path.is_none() {
+            notice(ui, p.warn, &mut |ui| {
+                ui.label(RichText::new("Ядро Xray не установлено. Оно нужно для подключения.").color(p.warn));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.core_install_button(ui, p));
+            });
+        }
+        if self.settings.mode == VpnMode::Tun && !self.is_admin {
+            let mut elevate = false;
+            notice(ui, p.warn, &mut |ui| {
+                ui.label(RichText::new("Для режима «Весь трафик» нужны права администратора.").color(p.warn));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::small_button(ui, "Перезапустить от имени администратора").clicked() {
+                        elevate = true;
+                    }
+                });
+            });
+            if elevate {
+                self.restart_as_admin();
+            }
+        }
+    }
+
+    fn home_power(&mut self, ui: &mut Ui, p: &Palette) {
         let state = match self.conn {
             Conn::Idle => PowerState::Off,
             Conn::Connecting { .. } => PowerState::Busy,
             Conn::Connected(_) => PowerState::On,
         };
-        ui.vertical_centered(|ui| {
-            let hint = match state {
-                PowerState::Off => "Включить VPN",
-                PowerState::Busy => "Отменить подключение",
-                PowerState::On => "Выключить VPN",
-            };
-            if widgets::power_button(ui, p, state, 148.0).on_hover_text(hint).clicked() {
-                self.toggle_connection();
+        let hint = match state {
+            PowerState::Off => "Включить VPN",
+            PowerState::Busy => "Отменить подключение",
+            PowerState::On => "Выключить VPN",
+        };
+        if widgets::power_button(ui, p, state, 128.0).on_hover_text(hint).clicked() {
+            self.toggle_connection();
+        }
+        ui.add_space(10.0);
+        let (title, color) = match state {
+            PowerState::Off => ("Отключено", p.muted),
+            PowerState::Busy => ("Подключение…", p.warn),
+            PowerState::On => ("Подключено", p.accent),
+        };
+        ui.label(RichText::new(title).font(strong(20.0)).color(color));
+        match &self.conn {
+            Conn::Connected(s) => {
+                ui.label(RichText::new(format!("Время сеанса {}", widgets::uptime(s.uptime_secs()))).color(p.muted).monospace());
             }
-            ui.add_space(10.0);
-            let (title, color) = match state {
-                PowerState::Off => ("Отключено", p.muted),
-                PowerState::Busy => ("Подключение…", p.warn),
-                PowerState::On => ("Подключено", p.accent),
-            };
-            ui.label(RichText::new(title).font(strong(20.0)).color(color));
-            match &self.conn {
-                Conn::Connected(s) => {
-                    ui.label(RichText::new(format!("Время сеанса {}", widgets::uptime(s.uptime_secs()))).color(p.muted).monospace());
-                }
-                _ => {
-                    ui.label(RichText::new(if state == PowerState::Busy { "Запуск ядра Xray" } else { "Нажмите кнопку, чтобы подключиться" }).color(p.muted));
-                }
+            _ => {
+                ui.label(RichText::new(if state == PowerState::Busy { "Запуск ядра Xray" } else { "Нажмите кнопку, чтобы подключиться" }).color(p.muted));
             }
-            ui.add_space(14.0);
-            let mut mode = self.settings.mode;
-            let busy = self.is_busy();
-            if widgets::centered_row(ui, "mode", |ui| widgets::segmented(ui, p, &mut mode, &[(VpnMode::Proxy, "Прокси"), (VpnMode::Tun, "Весь трафик")], !busy)) {
-                self.settings.mode = mode;
-                self.save_settings_if_changed();
-                if mode == VpnMode::Tun && !self.is_admin && self.is_connected() {
-                    self.disconnect();
-                    self.last_error = Some("Режим «Весь трафик» требует прав администратора. Подключение остановлено.".into());
-                } else {
-                    self.reconnect_if_connected();
-                }
+        }
+        ui.add_space(14.0);
+        let mut mode = self.settings.mode;
+        let busy = self.is_busy();
+        if widgets::centered_row(ui, "mode", |ui| widgets::segmented(ui, p, &mut mode, &[(VpnMode::Proxy, "Прокси"), (VpnMode::Tun, "Весь трафик")], !busy)) {
+            self.settings.mode = mode;
+            self.save_settings_if_changed();
+            if mode == VpnMode::Tun && !self.is_admin && self.is_connected() {
+                self.disconnect();
+                self.last_error = Some("Режим «Весь трафик» требует прав администратора. Подключение остановлено.".into());
+            } else {
+                self.reconnect_if_connected();
             }
-            ui.add_space(4.0);
-            let desc = match self.settings.mode {
-                VpnMode::Proxy => "Через VPN идут программы, использующие системный прокси Windows (браузеры и большинство приложений).",
-                VpnMode::Tun => "Весь трафик компьютера идёт через виртуальный адаптер VC-TUN. Нужны права администратора.",
-            };
-            ui.add(egui::Label::new(RichText::new(desc).color(p.muted).size(12.5)).wrap());
-        });
+        }
+        ui.add_space(6.0);
+        let desc = match self.settings.mode {
+            VpnMode::Proxy => "Через VPN идут программы, использующие системный прокси Windows (браузеры и большинство приложений).",
+            VpnMode::Tun => "Весь трафик компьютера идёт через виртуальный адаптер VC-TUN. Нужны права администратора.",
+        };
+        ui.add(egui::Label::new(RichText::new(desc).color(p.muted).size(12.5)).wrap().halign(Align::Center));
+    }
 
-        ui.add_space(18.0);
+    fn home_network(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut refresh = false;
+        let mut copy: Option<String> = None;
+        widgets::card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Сетевая карта").font(strong(15.0)).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.settings.show_ip_info {
+                        return;
+                    }
+                    if self.ip.vpn_loading || self.ip.direct_loading {
+                        ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                    } else if widgets::small_button(ui, "Обновить").on_hover_text("Определить IP-адреса заново").clicked() {
+                        refresh = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let connected = self.is_connected();
+            let ok = |r: &Option<Result<vc::geoip::IpInfo, String>>| r.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+            let direct = ok(&self.ip.direct);
+            let vpn = if connected { ok(&self.ip.vpn) } else { None };
+            let mut markers = Vec::new();
+            if let Some((lat, lon)) = direct.as_ref().and_then(|d| d.coords) {
+                markers.push(netmap::Marker { lat, lon, label: "Вы".into(), primary: false });
+            }
+            if let Some(v) = &vpn
+                && let Some((lat, lon)) = v.coords
+            {
+                let label = if v.country.is_empty() { "VPN".to_string() } else { format!("VPN · {}", v.country) };
+                markers.push(netmap::Marker { lat, lon, label, primary: true });
+            }
+            let w = ui.available_width();
+            netmap::show(ui, p, w, &markers);
+            ui.add_space(10.0);
+
+            if !self.settings.show_ip_info {
+                ui.label(RichText::new("Определение IP-адреса выключено в настройках.").color(p.muted).size(12.5));
+                return;
+            }
+            let value_w = (w - 150.0).max(80.0);
+            egui::Grid::new("vc-net-grid").num_columns(2).spacing([14.0, 2.0]).show(ui, |ui| {
+                let key = |ui: &mut Ui, t: &str| {
+                    ui.label(RichText::new(t).color(p.muted).size(12.5));
+                };
+                let val = |ui: &mut Ui, t: &str, color: Color32| {
+                    ui.scope(|ui| {
+                        ui.set_max_width(value_w);
+                        ui.add(egui::Label::new(RichText::new(t).color(color).size(12.5)).truncate());
+                    });
+                };
+                let ip_row = |ui: &mut Ui, state: &Option<Result<vc::geoip::IpInfo, String>>, loading: bool, copy: &mut Option<String>| match state {
+                    Some(Ok(i)) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(i.ip.to_string()).monospace().color(p.text));
+                            if ui.add(egui::Button::new(RichText::new("Копировать").size(11.5)).small()).clicked() {
+                                *copy = Some(i.ip.to_string());
+                            }
+                        });
+                    }
+                    Some(Err(e)) if !loading => {
+                        ui.label(RichText::new("не удалось определить").color(p.danger).size(12.5)).on_hover_text(e.as_str());
+                    }
+                    _ => {
+                        ui.label(RichText::new("определяется…").color(p.muted).size(12.5));
+                    }
+                };
+                if connected {
+                    key(ui, "IP через VPN");
+                    ip_row(ui, &self.ip.vpn, self.ip.vpn_loading, &mut copy);
+                    ui.end_row();
+                    if let Some(v) = &vpn {
+                        key(ui, "Выход VPN");
+                        val(ui, &v.place(), p.text);
+                        ui.end_row();
+                        if !v.isp.is_empty() {
+                            key(ui, "Провайдер");
+                            val(ui, &v.isp, p.text);
+                            ui.end_row();
+                        }
+                    }
+                    if let Conn::Connected(s) = &self.conn {
+                        key(ui, "Подключение");
+                        let t = match s.mode {
+                            VpnMode::Proxy => format!(
+                                "SOCKS5 :{} · HTTP :{}{}",
+                                s.socks_port,
+                                s.http_port,
+                                if s.proxy_applied { " · системный прокси" } else { "" }
+                            ),
+                            VpnMode::Tun => format!("адаптер {} · весь трафик", vc::xray_config::TUN_NAME),
+                        };
+                        val(ui, &t, p.text);
+                        ui.end_row();
+                    }
+                    key(ui, "IP без VPN");
+                    match &direct {
+                        Some(d) => val(ui, &format!("{} · {}", d.ip, d.place()), p.muted),
+                        None => val(ui, "—", p.muted),
+                    }
+                    ui.end_row();
+                } else {
+                    key(ui, "Ваш IP");
+                    ip_row(ui, &self.ip.direct, self.ip.direct_loading, &mut copy);
+                    ui.end_row();
+                    if let Some(d) = &direct {
+                        key(ui, "Местоположение");
+                        val(ui, &d.place(), p.text);
+                        ui.end_row();
+                        if !d.isp.is_empty() {
+                            key(ui, "Провайдер");
+                            val(ui, &d.isp, p.text);
+                            ui.end_row();
+                        }
+                    }
+                }
+            });
+            if !connected {
+                ui.add_space(4.0);
+                ui.label(RichText::new("После подключения на карте появится точка выхода VPN и её IP-адрес.").color(p.muted).size(12.0));
+            }
+        });
+        if refresh {
+            self.refresh_ip();
+        }
+        if let Some(ip) = copy {
+            self.copy_to_clipboard(&ip, "IP-адрес");
+        }
+    }
+
+    fn home_server(&mut self, ui: &mut Ui, p: &Palette) {
         widgets::section_label(ui, p, "Сервер");
         ui.add_space(2.0);
         let selected = self.profiles.selected_server().cloned();
@@ -245,18 +448,6 @@ impl VcApp {
         });
         if go_servers {
             self.page = Page::Servers;
-        }
-        if let Conn::Connected(s) = &self.conn
-            && s.mode == VpnMode::Proxy
-        {
-            ui.add_space(6.0);
-            let txt = format!(
-                "Локальные порты: SOCKS5 127.0.0.1:{} · HTTP 127.0.0.1:{}{}",
-                s.socks_port,
-                s.http_port,
-                if s.proxy_applied { " · системный прокси включён" } else { "" }
-            );
-            ui.label(RichText::new(txt).color(p.muted).size(12.5));
         }
     }
 
@@ -573,6 +764,10 @@ impl VcApp {
             });
             ui.add_space(12.0);
 
+            widgets::section_label(ui, p, "Автообновление");
+            widgets::card(ui, p, |ui| self.settings_auto_update(ui, p));
+            ui.add_space(12.0);
+
             widgets::section_label(ui, p, "Подключение");
             widgets::card(ui, p, |ui| {
                 if !matches!(self.conn, Conn::Idle) {
@@ -620,6 +815,45 @@ impl VcApp {
             });
             ui.add_space(12.0);
 
+            widgets::section_label(ui, p, "Сетевая карта");
+            widgets::card(ui, p, |ui| {
+                if ui.checkbox(&mut self.settings.show_ip_info, "Определять IP-адрес и местоположение").changed() {
+                    if self.settings.show_ip_info {
+                        self.refresh_ip();
+                    } else {
+                        self.ip.direct = None;
+                        self.ip.vpn = None;
+                    }
+                }
+                ui.label(
+                    RichText::new("Запрос отправляется в ipwho.is (резервные: ip.sb, ipinfo.io) при запуске, после подключения и по кнопке «Обновить». Местоположение примерное — по базе IP-адресов.")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+            });
+            ui.add_space(12.0);
+
+            widgets::section_label(ui, p, "Процессы ядра");
+            widgets::card(ui, p, |ui| {
+                ui.label(RichText::new("Если VPN вылетел, а xray.exe остался работать и держит порты, его можно завершить здесь. Заодно возвращается системный прокси.").color(p.muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let enabled = !self.killing_xray && !self.is_busy();
+                    if ui.add_enabled(enabled, egui::Button::new("Завершить xray.exe")).on_hover_text("Только процессы из папок ядра VC. Если VPN включён, он будет отключён.").clicked() {
+                        self.kill_xray(false, false);
+                    }
+                    if ui.add_enabled(enabled, egui::Button::new("Все процессы xray.exe…")).on_hover_text("Включая xray других программ").clicked() {
+                        self.dialog = Dialog::ConfirmKillAllXray;
+                    }
+                    if self.killing_xray {
+                        ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.settings.kill_stale_xray, "Автоматически завершать оставшийся xray.exe VC при запуске");
+            });
+            ui.add_space(12.0);
+
             widgets::section_label(ui, p, "Внешний вид");
             widgets::card(ui, p, |ui| {
                 let mut t = self.settings.theme;
@@ -645,6 +879,81 @@ impl VcApp {
             });
             ui.add_space(8.0);
         });
+    }
+
+    fn settings_auto_update(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.checkbox(&mut self.settings.auto_update_subs, "Обновлять подписки и их серверы автоматически");
+        ui.add_enabled_ui(self.settings.auto_update_subs, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(26.0);
+                ui.label(RichText::new("Каждые").color(p.muted));
+                ui.add(egui::Slider::new(&mut self.settings.sub_update_hours, 1..=vc::model::SUB_UPDATE_MAX_HOURS).suffix(" ч").logarithmic(true));
+            });
+        });
+        ui.checkbox(&mut self.settings.auto_ping, "Проверять пинг серверов при запуске и после обновления подписок");
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.settings.auto_update_app, "Проверять и загружать новые версии VC (раз в сутки)");
+        ui.add_space(4.0);
+        let mut check = false;
+        let mut restart = false;
+        let mut open_page: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Установлена версия {}", vc::self_update::current_version())).color(p.text));
+            ui.add_space(8.0);
+            match &self.app_update {
+                AppUpdate::Checking => {
+                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                    ui.label(RichText::new("Проверка…").color(p.muted));
+                }
+                AppUpdate::Downloading(rel, pr) => {
+                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                    let done = pr.downloaded.load(std::sync::atomic::Ordering::Relaxed);
+                    let t = match pr.fraction() {
+                        Some(f) => format!("Загрузка {} — {:.0}%", rel.version, f * 100.0),
+                        None => format!("Загрузка {} — {}", rel.version, widgets::human_bytes(done)),
+                    };
+                    ui.label(RichText::new(t).color(p.muted));
+                }
+                AppUpdate::Ready(rel) => {
+                    ui.label(RichText::new(format!("Версия {} готова к установке", rel.version)).color(p.accent));
+                    if widgets::primary_button(ui, p, "Перезапустить").clicked() {
+                        restart = true;
+                    }
+                }
+                AppUpdate::Available(rel, _) => {
+                    ui.label(RichText::new(format!("Доступна версия {}", rel.version)).color(p.warn));
+                    if ui.button("Страница релиза").clicked() {
+                        open_page = Some(rel.page_url.clone());
+                    }
+                }
+                state => {
+                    if ui.button("Проверить обновления").clicked() {
+                        check = true;
+                    }
+                    if matches!(state, AppUpdate::UpToDate) {
+                        ui.label(RichText::new("Это последняя версия").color(p.muted));
+                    }
+                }
+            }
+        });
+        if let AppUpdate::Failed(e) = &self.app_update {
+            ui.add(egui::Label::new(RichText::new(e.as_str()).color(p.danger).size(12.5)).wrap());
+        }
+        if let Some(t) = self.settings.app_update_checked_at {
+            ui.label(RichText::new(format!("Последняя проверка: {}", widgets::ago(t))).size(12.0).color(p.muted));
+        }
+        ui.label(RichText::new("Новая версия скачивается из GitHub Releases, проверяется по SHA-256 и ставится при перезапуске или выходе из VC.").size(12.0).color(p.muted));
+        if check {
+            self.check_app_update(true);
+        }
+        if restart {
+            self.restart_to_update();
+        }
+        if let Some(url) = open_page {
+            vc::platform::open_url(&url);
+        }
     }
 
     fn core_install_button(&mut self, ui: &mut Ui, p: &Palette) {
@@ -800,6 +1109,17 @@ impl VcApp {
                     },
                 }
             }
+            Dialog::ConfirmKillAllXray => {
+                let text = "Будут завершены все процессы xray.exe на компьютере, в том числе запущенные другими VPN-клиентами. Если VPN в VC включён, он отключится.";
+                match confirm_with(ctx, frame, p, "vc-kill-all", "Завершить все процессы xray.exe?", text, "Завершить") {
+                    Some(true) => {
+                        self.kill_xray(true, false);
+                        keep = false;
+                    }
+                    Some(false) => keep = false,
+                    None => {}
+                }
+            }
         }
         // Диалог мог быть заменён во время обработки (например, новым тостом — нет, но на всякий случай).
         if keep && matches!(self.dialog, Dialog::None) {
@@ -840,6 +1160,10 @@ impl VcApp {
 }
 
 fn confirm(ctx: &egui::Context, frame: egui::Frame, p: &Palette, id: &str, title: &str, text: &str) -> Option<bool> {
+    confirm_with(ctx, frame, p, id, title, text, "Удалить")
+}
+
+fn confirm_with(ctx: &egui::Context, frame: egui::Frame, p: &Palette, id: &str, title: &str, text: &str, action: &str) -> Option<bool> {
     let r = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
         ui.set_width(400.0);
         ui.label(RichText::new(title).font(strong(17.0)));
@@ -847,7 +1171,7 @@ fn confirm(ctx: &egui::Context, frame: egui::Frame, p: &Palette, id: &str, title
         ui.add_space(10.0);
         let mut res = None;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::danger_button(ui, p, "Удалить").clicked() {
+            if widgets::danger_button(ui, p, action).clicked() {
                 res = Some(true);
             }
             if ui.button("Отмена").clicked() {

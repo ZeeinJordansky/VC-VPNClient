@@ -13,10 +13,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let elevated_restart = args.iter().any(|a| a == "--elevated");
     let use_wgpu = args.iter().any(|a| a == RENDERER_FALLBACK_ARG);
+    let updated_restart = args.iter().any(|a| a == "--updated");
 
-    // Единственный экземпляр. После перезапуска с правами администратора
-    // ждём, пока старый процесс закроется и освободит мьютекс.
-    let deadline = Instant::now() + Duration::from_secs(if elevated_restart || use_wgpu { 6 } else { 0 });
+    // Единственный экземпляр. После перезапуска (права администратора,
+    // другой рендерер, обновление) ждём, пока старый процесс освободит мьютекс.
+    let deadline = Instant::now() + Duration::from_secs(if elevated_restart || use_wgpu || updated_restart { 6 } else { 0 });
     let guard = loop {
         match vc::platform::acquire_single_instance() {
             Some(g) => break g,

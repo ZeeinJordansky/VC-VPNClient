@@ -140,6 +140,10 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
 }
 
 impl Session {
+    pub fn pid(&self) -> u32 {
+        self.process.pid()
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.process.started.elapsed().as_secs()
     }

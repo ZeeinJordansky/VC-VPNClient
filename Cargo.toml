@@ -1,6 +1,6 @@
 [package]
 name = "vc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "VC - VPNClient: VPN-клиент для Windows на базе Xray-core"
 license = "MIT"
@@ -24,12 +24,12 @@ rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
-ureq = "3.5.2"
+ureq = { version = "3.5.2", features = ["platform-verifier"] }
 url = "2.5.9"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Networking_WinInet", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Networking_WinInet", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp"] }
 winreg = "0.56.0"
 
 [build-dependencies]

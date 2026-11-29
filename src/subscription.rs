@@ -6,6 +6,20 @@ use std::time::Duration;
 
 pub const MAX_BODY: u64 = 8 * 1024 * 1024;
 pub const MAX_SERVERS: usize = 2000;
+/// После неудачной попытки автообновление повторяется не раньше чем через 30 минут.
+pub const RETRY_SECS: u64 = 30 * 60;
+
+/// Пора ли обновлять подписку автоматически.
+pub fn is_due(sub: &crate::model::Subscription, now: u64, interval_secs: u64) -> bool {
+    next_due(sub, interval_secs) <= now
+}
+
+/// Момент (unix-время), когда подписку пора обновить.
+pub fn next_due(sub: &crate::model::Subscription, interval_secs: u64) -> u64 {
+    let by_success = sub.updated_at.map_or(0, |t| t.saturating_add(interval_secs));
+    let by_attempt = sub.attempted_at.map_or(0, |t| t.saturating_add(RETRY_SECS.min(interval_secs)));
+    by_success.max(by_attempt)
+}
 
 #[derive(Debug)]
 pub struct FetchResult {
@@ -120,6 +134,21 @@ mod tests {
     fn body_errors_are_explained() {
         assert!(parse_body("<html></html>").unwrap_err().contains("веб-страницу"));
         assert!(parse_body("{\"outbounds\":[]}").unwrap_err().contains("JSON"));
+    }
+
+    #[test]
+    fn auto_update_schedule() {
+        use crate::model::Subscription;
+        let h = 3600;
+        let fresh = Subscription::default();
+        assert!(is_due(&fresh, 1_000_000, 12 * h), "новая подписка обновляется сразу");
+        let ok = Subscription { updated_at: Some(1_000_000), attempted_at: Some(1_000_000), ..Default::default() };
+        assert!(!is_due(&ok, 1_000_000 + 11 * h, 12 * h));
+        assert!(is_due(&ok, 1_000_000 + 12 * h, 12 * h));
+        // ошибка: успешное обновление давно, но последняя попытка только что
+        let failed = Subscription { updated_at: Some(0), attempted_at: Some(2_000_000), ..Default::default() };
+        assert!(!is_due(&failed, 2_000_000 + 60, 12 * h));
+        assert!(is_due(&failed, 2_000_000 + RETRY_SECS, 12 * h));
     }
 
     #[test]

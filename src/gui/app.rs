@@ -2,7 +2,9 @@
 //!
 //! Все долгие операции (подключение, подписки, пинг, загрузка ядра) выполняются
 //! в коротких потоках, которые завершаются сразу после работы и присылают
-//! результат через канал. Постоянных фоновых задач нет.
+//! результат через канал. Постоянных фоновых задач нет: автообновление —
+//! это проверка расписания при перерисовке окна плюс отложенная перерисовка
+//! к ближайшему сроку (`request_repaint_after`), без отдельного потока-таймера.
 
 use super::theme;
 use eframe::egui;
@@ -14,7 +16,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use vc::connect::Session;
 use vc::core_update::Progress;
+use vc::geoip::IpInfo;
 use vc::model::{Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
+use vc::procs::KillReport;
+use vc::self_update::Release;
 use vc::storage::Paths;
 use vc::subscription::FetchResult;
 
@@ -40,7 +45,44 @@ pub enum Event {
     Subscription(String, Result<FetchResult, String>),
     CoreInstalled(Result<String, String>),
     CoreVersion(Option<String>),
+    /// `via_vpn`, номер сеанса IP-запроса (устаревшие ответы отбрасываются), результат.
+    Ip { via_vpn: bool, token: u64, result: Result<IpInfo, String> },
+    UpdateChecked { manual: bool, result: Result<Option<Release>, String> },
+    UpdateDownloaded(Release, Result<PathBuf, String>),
+    XrayKilled { auto: bool, result: Result<KillReport, String> },
 }
+
+/// Состояние обновления самого клиента.
+pub enum AppUpdate {
+    Idle,
+    Checking,
+    /// Найдена новая версия, но установить её автоматически нельзя (не Windows
+    /// или загрузка не удалась) — показывается ссылка на страницу релиза.
+    Available(Release, Option<String>),
+    Downloading(Release, Arc<Progress>),
+    /// Файл скачан и проверен; заменится при перезапуске или выходе.
+    Ready(Release),
+    UpToDate,
+    Failed(String),
+}
+
+/// Сведения об IP: прямой адрес и адрес выхода VPN.
+#[derive(Default)]
+pub struct IpState {
+    pub direct: Option<Result<IpInfo, String>>,
+    pub vpn: Option<Result<IpInfo, String>>,
+    pub direct_loading: bool,
+    pub vpn_loading: bool,
+    /// Увеличивается при каждом подключении/отключении.
+    pub token: u64,
+}
+
+/// Через сколько после запуска выполняются первые автоматические задачи.
+const AUTO_START_DELAY: Duration = Duration::from_secs(5);
+/// Не чаще одного раза в столько времени проверяется расписание.
+const AUTO_EVAL_EVERY: Duration = Duration::from_secs(60);
+/// Проверка новой версии VC — раз в сутки.
+const APP_UPDATE_EVERY_SECS: u64 = 24 * 3600;
 
 pub enum Conn {
     Idle,
@@ -67,6 +109,7 @@ pub enum Dialog {
     EditServer { id: String, name: String, link: String, error: Option<String> },
     ConfirmDeleteServer(String),
     ConfirmDeleteSubscription(String),
+    ConfirmKillAllXray,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +161,13 @@ pub struct VcApp {
     pub logo: Option<egui::TextureHandle>,
     pub reconnect_pending: bool,
     pub close_requested: bool,
+    pub ip: IpState,
+    pub app_update: AppUpdate,
+    /// Подписки, обновляемые по расписанию (без всплывающих уведомлений об успехе).
+    auto_subs: HashSet<String>,
+    next_auto_eval: Instant,
+    startup_tasks_done: bool,
+    pub killing_xray: bool,
     notifier: Notifier,
     rx: Receiver<Event>,
 }
@@ -160,6 +210,12 @@ impl VcApp {
             logo,
             reconnect_pending: false,
             close_requested: false,
+            ip: IpState::default(),
+            app_update: AppUpdate::Idle,
+            auto_subs: HashSet::new(),
+            next_auto_eval: Instant::now() + AUTO_START_DELAY,
+            startup_tasks_done: false,
+            killing_xray: false,
             notifier,
             rx,
             paths,
@@ -177,6 +233,24 @@ impl VcApp {
         let _ = std::fs::remove_file(app.paths.runtime_dir().join("config.json"));
         app.refresh_core_info();
         log::info!("VC {} запущен, данные: {}", env!("CARGO_PKG_VERSION"), app.paths.data_dir.display());
+        if app.settings.kill_stale_xray {
+            // Синхронно и до возможного автоподключения ниже: фоновая версия
+            // могла бы завершить уже новое ядро. Операция занимает миллисекунды.
+            let dirs = vc::xray_process::core_dirs(&app.paths.core_dir());
+            match vc::procs::kill_xray(&dirs, false, &[]) {
+                Ok(r) if r.killed > 0 => app.toast(format!("Завершён оставшийся процесс xray (без VC): {}", r.killed), ToastKind::Info),
+                Ok(_) => {}
+                Err(e) => log::warn!("Проверка оставшихся процессов xray: {e}"),
+            }
+        }
+        if app.settings.show_ip_info {
+            app.lookup_ip(false);
+        }
+        cc.egui_ctx.request_repaint_after(AUTO_START_DELAY);
+        if std::env::args().any(|a| a == "--reconnect") {
+            // Перезапуск после обновления: VPN был включён — включаем снова.
+            app.connect();
+        }
         app
     }
 
@@ -241,6 +315,10 @@ impl VcApp {
         if !matches!(self.conn, Conn::Idle) {
             return;
         }
+        if self.killing_xray {
+            self.toast("Подождите: завершаются процессы xray", ToastKind::Info);
+            return;
+        }
         let Some(server) = self.profiles.selected_server().cloned() else {
             self.toast("Сначала добавьте и выберите сервер", ToastKind::Error);
             self.page = Page::Servers;
@@ -270,6 +348,9 @@ impl VcApp {
     pub fn disconnect(&mut self) {
         if let Conn::Connected(mut s) = std::mem::replace(&mut self.conn, Conn::Idle) {
             s.shutdown();
+            self.ip.token += 1;
+            self.ip.vpn = None;
+            self.ip.vpn_loading = false;
         }
     }
 
@@ -422,13 +503,23 @@ impl VcApp {
     }
 
     pub fn update_subscription(&mut self, id: &str) {
+        self.start_subscription_update(id, false);
+    }
+
+    fn start_subscription_update(&mut self, id: &str, auto: bool) {
         if self.updating_subs.contains(id) {
             return;
         }
-        let Some(sub) = self.profiles.subscriptions.iter().find(|s| s.id == id) else { return };
+        let Some(sub) = self.profiles.subscriptions.iter_mut().find(|s| s.id == id) else { return };
+        sub.attempted_at = Some(unix_now());
         let url = sub.url.clone();
         let id = id.to_string();
         self.updating_subs.insert(id.clone());
+        if auto {
+            self.auto_subs.insert(id.clone());
+        } else {
+            self.auto_subs.remove(&id);
+        }
         let proxy = self.proxy_for_requests();
         let n = self.notifier();
         spawn("vc-sub", move || {
@@ -638,6 +729,11 @@ impl VcApp {
                                     self.toast(note, ToastKind::Info);
                                 }
                                 self.conn = Conn::Connected(Box::new(s));
+                                self.ip.token += 1;
+                                self.ip.vpn = None;
+                                if self.settings.show_ip_info {
+                                    self.lookup_ip(true);
+                                }
                             }
                         }
                         Err(e) => {
@@ -657,6 +753,7 @@ impl VcApp {
                 }
                 Event::Subscription(id, result) => {
                     self.updating_subs.remove(&id);
+                    let auto = self.auto_subs.remove(&id);
                     if !self.profiles.subscriptions.iter().any(|s| s.id == id) {
                         continue; // удалили, пока шло обновление
                     }
@@ -685,16 +782,28 @@ impl VcApp {
                                 if skipped > 0 {
                                     msg.push_str(&format!(", пропущено {skipped}"));
                                 }
-                                self.toast(msg, ToastKind::Success);
+                                if auto {
+                                    log::info!("Автообновление подписки: {msg}");
+                                } else {
+                                    self.toast(msg, ToastKind::Success);
+                                }
                             }
                             self.save_profiles();
+                            if auto && self.settings.auto_ping {
+                                let ids = self.profiles.servers.iter().filter(|s| s.subscription_id.as_deref() == Some(id.as_str())).map(|s| s.id.clone()).collect();
+                                self.ping_servers(ids);
+                            }
                         }
                         Err(e) => {
                             if let Some(sub) = self.profiles.subscriptions.iter_mut().find(|s| s.id == id) {
                                 log::warn!("Подписка «{}» не обновлена: {e}", sub.name);
                                 let msg = format!("«{}»: {e}", sub.name);
                                 sub.last_error = Some(e);
-                                self.toast(msg, ToastKind::Error);
+                                // Ошибка автообновления видна на странице «Подписки»; всплывающее
+                                // окно не показываем, чтобы не мешать (повтор — через 30 минут).
+                                if !auto {
+                                    self.toast(msg, ToastKind::Error);
+                                }
                             }
                             self.save_profiles();
                         }
@@ -715,8 +824,310 @@ impl VcApp {
                     self.refresh_core_info();
                 }
                 Event::CoreVersion(v) => self.core_version = v,
+                Event::Ip { via_vpn, token, result } => {
+                    if let Err(e) = &result {
+                        log::warn!("{e}");
+                    }
+                    if via_vpn {
+                        if token == self.ip.token && self.is_connected() {
+                            self.ip.vpn_loading = false;
+                            self.ip.vpn = Some(result);
+                        }
+                    } else {
+                        self.ip.direct_loading = false;
+                        // Прямой запрос в режиме TUN ушёл бы через VPN — такой ответ не сохраняем.
+                        let through_tun = matches!(&self.conn, Conn::Connected(s) if s.mode == VpnMode::Tun);
+                        if !through_tun {
+                            self.ip.direct = Some(result);
+                        }
+                    }
+                }
+                Event::UpdateChecked { manual, result } => match result {
+                    Ok(Some(rel)) => {
+                        log::info!("Доступна новая версия VC {}", rel.version);
+                        if cfg!(windows) {
+                            self.download_update(rel);
+                        } else {
+                            self.app_update = AppUpdate::Available(rel, None);
+                        }
+                    }
+                    Ok(None) => {
+                        self.app_update = AppUpdate::UpToDate;
+                        if manual {
+                            self.toast("Установлена последняя версия VC", ToastKind::Success);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Проверка обновлений VC: {e}");
+                        if manual {
+                            self.toast(e.clone(), ToastKind::Error);
+                        }
+                        self.app_update = AppUpdate::Failed(e);
+                    }
+                },
+                Event::UpdateDownloaded(rel, result) => match result {
+                    Ok(path) => {
+                        log::info!("Обновление VC {} загружено: {}", rel.version, path.display());
+                        self.toast(format!("Версия VC {} загружена. Она установится при перезапуске.", rel.version), ToastKind::Success);
+                        self.app_update = AppUpdate::Ready(rel);
+                    }
+                    Err(e) => {
+                        log::error!("Загрузка обновления VC: {e}");
+                        self.app_update = AppUpdate::Available(rel, Some(e));
+                    }
+                },
+                Event::XrayKilled { auto, result } => {
+                    self.killing_xray = false;
+                    match result {
+                        Ok(r) => {
+                            let mut msg = match r.killed {
+                                0 if !auto => "Зависших процессов xray не найдено".to_string(),
+                                0 => String::new(),
+                                n => format!("Завершено процессов xray: {n}"),
+                            };
+                            if r.failed > 0 {
+                                msg.push_str(&format!("{}не удалось завершить: {} (нужны права администратора?)", if msg.is_empty() { "" } else { ". " }, r.failed));
+                            }
+                            if !auto && r.skipped > 0 {
+                                msg.push_str(&format!(". Сторонних xray не тронуто: {}", r.skipped));
+                            }
+                            if !msg.is_empty() {
+                                let kind = if r.failed > 0 { ToastKind::Error } else if r.killed > 0 { ToastKind::Success } else { ToastKind::Info };
+                                self.toast(msg, kind);
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("Завершение xray: {e}");
+                            if !auto {
+                                self.toast(e, ToastKind::Error);
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // ---------- IP и сетевая карта ----------
+
+    /// `via_vpn = true` — адрес выхода VPN (через локальный HTTP-порт xray или,
+    /// в режиме TUN, напрямую — трафик и так идёт через адаптер).
+    pub fn lookup_ip(&mut self, via_vpn: bool) {
+        let proxy = if via_vpn {
+            match &self.conn {
+                Conn::Connected(s) if s.mode == VpnMode::Proxy => Some(format!("http://127.0.0.1:{}", s.http_port)),
+                Conn::Connected(_) => None,
+                _ => return,
+            }
+        } else {
+            if matches!(&self.conn, Conn::Connected(s) if s.mode == VpnMode::Tun) || self.ip.direct_loading {
+                return;
+            }
+            None
+        };
+        if via_vpn {
+            if self.ip.vpn_loading {
+                return;
+            }
+            self.ip.vpn_loading = true;
+        } else {
+            self.ip.direct_loading = true;
+        }
+        let token = self.ip.token;
+        let n = self.notifier();
+        spawn("vc-ip", move || n.send(Event::Ip { via_vpn, token, result: vc::geoip::lookup(proxy.as_deref()) }));
+    }
+
+    pub fn refresh_ip(&mut self) {
+        if self.is_connected() {
+            self.lookup_ip(true);
+        }
+        self.lookup_ip(false);
+    }
+
+    // ---------- Автообновление ----------
+
+    /// Проверяет расписание автоматических задач. Вызывается при каждой
+    /// перерисовке, но реально работает не чаще раза в минуту.
+    pub fn auto_tasks(&mut self, ctx: &egui::Context) {
+        let now_i = Instant::now();
+        if now_i < self.next_auto_eval {
+            ctx.request_repaint_after(self.next_auto_eval - now_i);
+            return;
+        }
+        self.next_auto_eval = now_i + AUTO_EVAL_EVERY;
+        let now = unix_now();
+        let mut next_due = u64::MAX;
+
+        if !self.startup_tasks_done {
+            self.startup_tasks_done = true;
+            if let Ok(exe) = std::env::current_exe() {
+                vc::self_update::cleanup(&exe);
+            }
+            if self.settings.auto_ping && !self.profiles.servers.is_empty() {
+                self.ping_all();
+            }
+        }
+
+        if self.settings.auto_update_subs {
+            let interval = u64::from(self.settings.sub_update_hours) * 3600;
+            let due: Vec<String> = self
+                .profiles
+                .subscriptions
+                .iter()
+                .filter(|s| !self.updating_subs.contains(&s.id))
+                .filter(|s| {
+                    let d = vc::subscription::next_due(s, interval);
+                    next_due = next_due.min(d);
+                    d <= now
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            if !due.is_empty() {
+                log::info!("Автообновление подписок: {}", due.len());
+                for id in due {
+                    self.start_subscription_update(&id, true);
+                }
+                self.save_profiles();
+            }
+        }
+
+        if self.settings.auto_update_app {
+            let d = self.settings.app_update_checked_at.map_or(0, |t| t.saturating_add(APP_UPDATE_EVERY_SECS));
+            let idle = matches!(self.app_update, AppUpdate::Idle | AppUpdate::UpToDate | AppUpdate::Failed(_));
+            if d <= now && idle {
+                self.check_app_update(false);
+            } else if idle {
+                next_due = next_due.min(d);
+            }
+        }
+
+        // Следующее пробуждение — к ближайшему сроку, но не раньше чем через минуту.
+        if next_due != u64::MAX {
+            let wait = Duration::from_secs(next_due.saturating_sub(now)).max(AUTO_EVAL_EVERY);
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    pub fn check_app_update(&mut self, manual: bool) {
+        if matches!(self.app_update, AppUpdate::Checking | AppUpdate::Downloading(..) | AppUpdate::Ready(_)) {
+            return;
+        }
+        self.app_update = AppUpdate::Checking;
+        self.settings.app_update_checked_at = Some(unix_now());
+        self.save_settings_if_changed();
+        let proxy = self.proxy_for_requests();
+        let n = self.notifier();
+        spawn("vc-upd-check", move || n.send(Event::UpdateChecked { manual, result: vc::self_update::check(proxy.as_deref()) }));
+    }
+
+    pub fn download_update(&mut self, rel: Release) {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.app_update = AppUpdate::Available(rel, Some(format!("Не удалось определить путь к VC.exe: {e}")));
+                return;
+            }
+        };
+        let progress = Arc::new(Progress::default());
+        self.app_update = AppUpdate::Downloading(rel.clone(), Arc::clone(&progress));
+        let proxy = self.proxy_for_requests();
+        let n = self.notifier();
+        let ctx = self.notifier.ctx.clone();
+        spawn("vc-upd-dl", move || {
+            let done = Arc::new(AtomicBool::new(false));
+            let done2 = Arc::clone(&done);
+            // Перерисовка прогресса — только на время загрузки.
+            let ticker = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+                while !done2.load(Ordering::Relaxed) {
+                    ctx.request_repaint();
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            });
+            let r = vc::self_update::download(&rel, &exe, progress, proxy.as_deref());
+            done.store(true, Ordering::Relaxed);
+            if let Ok(t) = ticker {
+                let _ = t.join();
+            }
+            n.send(Event::UpdateDownloaded(rel, r));
+        });
+    }
+
+    /// Ставит скачанную версию и перезапускает VC. Если VPN был включён,
+    /// новая версия подключится снова.
+    pub fn restart_to_update(&mut self) {
+        if self.is_busy() {
+            self.toast("Дождитесь окончания подключения", ToastKind::Error);
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.toast(format!("Не удалось определить путь к VC.exe: {e}"), ToastKind::Error);
+                return;
+            }
+        };
+        let was_connected = self.is_connected();
+        self.disconnect();
+        self.save_settings_if_changed();
+        if let Err(e) = vc::self_update::apply(&exe) {
+            self.toast(e, ToastKind::Error);
+            return;
+        }
+        self.app_update = AppUpdate::Idle;
+        self.instance_guard = None;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--updated");
+        if was_connected {
+            cmd.arg("--reconnect");
+        }
+        if std::env::args().any(|a| a == "--renderer=wgpu") {
+            cmd.arg("--renderer=wgpu");
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                log::info!("Перезапуск для обновления");
+                self.close_requested = true;
+            }
+            Err(e) => {
+                // Файл уже заменён: новая версия запустится при следующем открытии VC.
+                self.instance_guard = vc::platform::acquire_single_instance();
+                self.toast(format!("Обновление установлено, но перезапуск не удался ({e}). Откройте VC заново."), ToastKind::Error);
+            }
+        }
+    }
+
+    // ---------- Процессы ядра ----------
+
+    /// Завершает процессы xray, оставшиеся без VC. `all` — включая сторонние.
+    /// Ядро текущего сеанса не трогается; при ручном вызове VPN сначала отключается.
+    pub fn kill_xray(&mut self, all: bool, auto: bool) {
+        if self.killing_xray {
+            return;
+        }
+        if self.is_busy() {
+            self.toast("Дождитесь окончания подключения", ToastKind::Error);
+            return;
+        }
+        if !auto && self.is_connected() {
+            self.disconnect();
+        }
+        // Вместе с ядром возвращаем системный прокси, если он остался от сбоя.
+        if !self.is_connected() {
+            match vc::sysproxy::restore(&self.paths.proxy_backup_file()) {
+                Ok(true) => self.toast("Системный прокси восстановлен", ToastKind::Info),
+                Ok(false) => {}
+                Err(e) => log::error!("Не удалось восстановить прокси: {e}"),
+            }
+        }
+        let except: Vec<u32> = match &self.conn {
+            Conn::Connected(s) => vec![s.pid()],
+            _ => Vec::new(),
+        };
+        self.killing_xray = true;
+        let dirs = vc::xray_process::core_dirs(&self.paths.core_dir());
+        let n = self.notifier();
+        spawn("vc-kill", move || n.send(Event::XrayKilled { auto, result: vc::procs::kill_xray(&dirs, all, &except) }));
     }
 
     /// Проверка состояния ядра; вызывается каждый кадр, сама операция — неблокирующая.
@@ -727,6 +1138,9 @@ impl VcApp {
                 s.shutdown();
                 self.conn = Conn::Idle;
                 self.last_error = Some(reason);
+                self.ip.token += 1;
+                self.ip.vpn = None;
+                self.ip.vpn_loading = false;
             } else {
                 // Таймер на главной обновляется раз в секунду; в остальных случаях
                 // (свёрнуто, другая страница) хватает редкой проверки, жив ли xray.
@@ -746,6 +1160,15 @@ impl VcApp {
         self.disconnect();
         self.finish_pending_connect();
         self.save_settings_if_changed();
+        // Скачанное обновление ставится при выходе — следующий запуск будет новой версией.
+        if matches!(self.app_update, AppUpdate::Ready(_))
+            && let Ok(exe) = std::env::current_exe()
+        {
+            match vc::self_update::apply(&exe) {
+                Ok(()) => log::info!("Обновление VC установлено при выходе"),
+                Err(e) => log::error!("Обновление VC не установлено: {e}"),
+            }
+        }
         log::info!("VC завершает работу");
     }
 }

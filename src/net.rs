@@ -25,6 +25,10 @@ pub fn agent_with(total_timeout: Duration, via_proxy: Option<&str>, https_only: 
         // клиентам с совместимым User-Agent.
         .user_agent(concat!("v2rayN/7.0 VC-VPNClient/", env!("CARGO_PKG_VERSION")))
         .proxy(proxy)
+        // Корневые сертификаты берутся из хранилища Windows, а не из встроенного
+        // списка: антивирусы с проверкой HTTPS и корпоративные прокси добавляют
+        // туда свой сертификат, и без этого подписки и обновления не работали бы.
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .build();
     Ok(cfg.new_agent())
 }

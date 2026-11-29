@@ -124,6 +124,9 @@ pub struct Subscription {
     pub updated_at: Option<u64>,
     pub user_info: Option<UserInfo>,
     pub last_error: Option<String>,
+    /// Время последней попытки обновления (в том числе неудачной) — чтобы
+    /// автообновление не повторяло запрос к недоступному серверу каждую минуту.
+    pub attempted_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -259,6 +262,18 @@ pub struct Settings {
     pub xray_log_level: String,
     pub ping_timeout_ms: u64,
     pub theme: Theme,
+    /// Автообновление подписок (и их серверов) по расписанию.
+    pub auto_update_subs: bool,
+    pub sub_update_hours: u32,
+    /// Пинг серверов после автообновления подписок и при запуске.
+    pub auto_ping: bool,
+    /// Автоматическая проверка и загрузка новых версий VC.
+    pub auto_update_app: bool,
+    pub app_update_checked_at: Option<u64>,
+    /// Определять IP и местоположение для сетевой карты.
+    pub show_ip_info: bool,
+    /// Завершать оставшийся без VC процесс xray при запуске.
+    pub kill_stale_xray: bool,
 }
 
 impl Default for Settings {
@@ -273,9 +288,18 @@ impl Default for Settings {
             xray_log_level: "warning".into(),
             ping_timeout_ms: 3000,
             theme: Theme::Dark,
+            auto_update_subs: true,
+            sub_update_hours: 12,
+            auto_ping: true,
+            auto_update_app: true,
+            app_update_checked_at: None,
+            show_ip_info: true,
+            kill_stale_xray: true,
         }
     }
 }
+
+pub const SUB_UPDATE_MAX_HOURS: u32 = 168;
 
 pub const LOG_LEVELS: [&str; 5] = ["debug", "info", "warning", "error", "none"];
 
@@ -295,6 +319,7 @@ impl Settings {
             self.xray_log_level = "warning".into();
         }
         self.ping_timeout_ms = self.ping_timeout_ms.clamp(500, 10_000);
+        self.sub_update_hours = self.sub_update_hours.clamp(1, SUB_UPDATE_MAX_HOURS);
         if self.tun_dns.trim().parse::<std::net::IpAddr>().is_err() {
             self.tun_dns = "1.1.1.1".into();
         }
@@ -380,6 +405,9 @@ mod tests {
         assert_eq!(s.xray_log_level, "warning");
         assert_eq!(s.ping_timeout_ms, 500);
         assert_eq!(s.tun_dns, "1.1.1.1");
+        let mut s = Settings { sub_update_hours: 0, ..Default::default() };
+        s.sanitize();
+        assert_eq!(s.sub_update_hours, 1);
     }
 
     #[test]
@@ -387,5 +415,8 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"mode":"tun"}"#).unwrap();
         assert_eq!(s.mode, VpnMode::Tun);
         assert_eq!(s.socks_port, 10808);
+        // новые поля версии 0.2 получают значения по умолчанию
+        assert!(s.auto_update_subs && s.auto_update_app && s.show_ip_info && s.kill_stale_xray);
+        assert_eq!(s.sub_update_hours, 12);
     }
 }

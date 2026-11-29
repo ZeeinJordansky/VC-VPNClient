@@ -141,3 +141,17 @@ pub fn open_folder(path: &std::path::Path) {
         log::warn!("Не удалось открыть папку {}: {e}", path.display());
     }
 }
+
+/// Открывает https-ссылку в браузере по умолчанию.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        log::warn!("Не удалось открыть ссылку: {e}");
+    }
+}
