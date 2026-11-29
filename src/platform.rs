@@ -142,6 +142,20 @@ pub fn open_folder(path: &std::path::Path) {
     }
 }
 
+/// Открывает локальный адрес панели управления в браузере.
+pub fn open_local_url(url: &str) {
+    if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+        return;
+    }
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        log::warn!("Не удалось открыть локальную веб-панель: {e}");
+    }
+}
+
 /// Открывает https-ссылку в браузере по умолчанию.
 pub fn open_url(url: &str) {
     if !url.starts_with("https://") {
