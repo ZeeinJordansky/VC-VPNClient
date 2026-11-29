@@ -7,6 +7,7 @@
 //! к ближайшему сроку (`request_repaint_after`), без отдельного потока-таймера.
 
 use super::theme;
+use super::web::{WebCommand, WebServer};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -51,6 +52,7 @@ pub enum Event {
     UpdateChecked { manual: bool, result: Result<Option<Release>, String> },
     UpdateDownloaded(Release, Result<PathBuf, String>),
     CoresKilled { auto: bool, result: Result<KillReport, String> },
+    WebControl { command: WebCommand, reply: Sender<Result<String, String>> },
 }
 
 /// Сведения об установленном ядре.
@@ -171,6 +173,7 @@ pub struct VcApp {
     pub logo: Option<egui::TextureHandle>,
     pub reconnect_pending: bool,
     pub close_requested: bool,
+    pub web_server: Option<WebServer>,
     pub ip: IpState,
     pub app_update: AppUpdate,
     /// Подписки, обновляемые по расписанию (без всплывающих уведомлений об успехе).
@@ -184,7 +187,13 @@ pub struct VcApp {
 
 impl VcApp {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Paths, warning: Option<String>, guard: Option<vc::platform::InstanceGuard>) -> Self {
-        let settings = paths.load_settings();
+        let mut settings = paths.load_settings();
+        if std::env::args().any(|arg| arg == "--start-web") {
+            settings.web_enabled = true;
+            if let Err(error) = paths.save_settings(&settings) {
+                log::error!("Не удалось сохранить состояние веб-панели: {error}");
+            }
+        }
         let profiles = paths.load_profiles();
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.theme);
@@ -219,6 +228,7 @@ impl VcApp {
             logo,
             reconnect_pending: false,
             close_requested: false,
+            web_server: None,
             ip: IpState::default(),
             app_update: AppUpdate::Idle,
             auto_subs: HashSet::new(),
@@ -231,6 +241,22 @@ impl VcApp {
         };
         if let Some(w) = warning {
             app.last_error = Some(w);
+        }
+        match WebServer::start(app.paths.bootstrap_dir.clone(), app.notifier.clone(), app.settings.web_enabled) {
+            Ok(server) => {
+                if app.settings.web_enabled {
+                    app.toast("Локальная веб-панель включена", ToastKind::Success);
+                }
+                app.web_server = Some(server);
+            }
+            Err(error) => {
+                log::error!("Не удалось запустить локальную веб-панель: {error}");
+                if app.settings.web_enabled {
+                    app.toast("Не удалось запустить локальную веб-панель. Проверьте журнал VC.", ToastKind::Error);
+                    app.settings.web_enabled = false;
+                    app.save_settings_if_changed();
+                }
+            }
         }
         // Восстановление системного прокси после аварийного завершения прошлого сеанса.
         match vc::sysproxy::restore(&app.paths.proxy_backup_file()) {
@@ -942,6 +968,73 @@ impl VcApp {
                         self.app_update = AppUpdate::Available(rel, Some(e));
                     }
                 },
+                Event::WebControl { command, reply } => {
+                    let result = match command {
+                        WebCommand::State => Ok(self.web_state_json()),
+                        WebCommand::Connect => {
+                            if self.is_busy() {
+                                Err("Подключение уже выполняется".to_string())
+                            } else if self.is_connected() {
+                                Ok(serde_json::json!({"ok": true, "state": "connected"}).to_string())
+                            } else if self.profiles.selected_server().is_none() {
+                                Err("Сначала добавьте и выберите сервер".to_string())
+                            } else {
+                                self.connect();
+                                Ok(serde_json::json!({"ok": true, "state": "connecting"}).to_string())
+                            }
+                        }
+                        WebCommand::Disconnect => {
+                            match &self.conn {
+                                Conn::Connected(_) => self.disconnect(),
+                                Conn::Connecting { cancel } => cancel.store(true, Ordering::SeqCst),
+                                Conn::Idle => {}
+                            }
+                            Ok(serde_json::json!({"ok": true, "state": "disconnecting"}).to_string())
+                        }
+                        WebCommand::Ping => {
+                            if self.pinging() {
+                                Err("Проверка задержки уже выполняется".to_string())
+                            } else if self.profiles.servers.is_empty() {
+                                Err("Список серверов пуст".to_string())
+                            } else {
+                                let ids = self.profiles.servers.iter().map(|server| server.id.clone()).collect();
+                                self.ping_servers(ids);
+                                Ok(serde_json::json!({"ok": true}).to_string())
+                            }
+                        }
+                        WebCommand::Select(id) => {
+                            if !self.profiles.servers.iter().any(|server| server.id == id) {
+                                Err("Сервер не найден".to_string())
+                            } else if self.is_busy() {
+                                Err("Дождитесь окончания подключения".to_string())
+                            } else {
+                                self.select_server(&id);
+                                Ok(serde_json::json!({"ok": true}).to_string())
+                            }
+                        }
+                        WebCommand::Enable => {
+                            if let Some(server) = &self.web_server {
+                                server.set_enabled(true);
+                                self.settings.web_enabled = true;
+                                self.save_settings_if_changed();
+                                Ok(serde_json::json!({"ok": true, "message": "Веб-панель включена"}).to_string())
+                            } else {
+                                Err("Локальная веб-панель не запущена".to_string())
+                            }
+                        }
+                        WebCommand::Disable => {
+                            if let Some(server) = &self.web_server {
+                                server.set_enabled(false);
+                                self.settings.web_enabled = false;
+                                self.save_settings_if_changed();
+                                Ok(serde_json::json!({"ok": true, "message": "Веб-панель выключена"}).to_string())
+                            } else {
+                                Err("Локальная веб-панель не запущена".to_string())
+                            }
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
                 Event::CoresKilled { auto, result } => {
                     self.killing_cores = false;
                     match result {
@@ -972,6 +1065,45 @@ impl VcApp {
                 }
             }
         }
+    }
+
+    fn web_state_json(&self) -> String {
+        let connection = match &self.conn {
+            Conn::Idle => ("disconnected", "Отключено"),
+            Conn::Connecting { .. } => ("connecting", "Подключение…"),
+            Conn::Connected(_) => ("connected", "Подключено"),
+        };
+        let current_server = match &self.conn {
+            Conn::Connected(session) => Some(session.server_name.clone()),
+            _ => self.profiles.selected_server().map(|server| server.name.clone()),
+        };
+        let servers: Vec<serde_json::Value> = self.profiles.servers.iter().map(|server| {
+            let ping = match self.pings.get(&server.id) {
+                Some(PingState::Pending) => "Проверяется".to_string(),
+                Some(PingState::Ok(ms)) => format!("{ms} мс"),
+                Some(PingState::Err(_)) => "Нет связи".to_string(),
+                None => "—".to_string(),
+            };
+            serde_json::json!({
+                "id": server.id,
+                "name": server.name,
+                "protocol": server.summary(),
+                "endpoint": server.endpoint(),
+                "selected": self.profiles.selected.as_deref() == Some(server.id.as_str()),
+                "ping": ping
+            })
+        }).collect();
+        let mode = match self.settings.mode {
+            VpnMode::Proxy => "Прокси",
+            VpnMode::Tun => "Весь трафик",
+        };
+        serde_json::json!({
+            "connection": connection.0,
+            "connection_label": connection.1,
+            "current_server": current_server,
+            "mode": mode,
+            "servers": servers
+        }).to_string()
     }
 
     // ---------- IP и сетевая карта ----------
@@ -1242,6 +1374,7 @@ impl VcApp {
                 Err(e) => log::error!("Обновление VC не установлено: {e}"),
             }
         }
+        self.web_server.take();
         log::info!("VC завершает работу");
     }
 }
