@@ -35,7 +35,7 @@ impl VcApp {
             self.frame_applied = Some(self.settings.custom_window_frame);
         }
         if self.settings.custom_window_frame {
-            self.custom_titlebar(ui.ctx(), &p);
+            self.custom_titlebar(ui, &p);
         }
 
         egui::Panel::left("vc-sidebar")
@@ -67,11 +67,11 @@ impl VcApp {
         }
     }
 
-    fn custom_titlebar(&mut self, ctx: &egui::Context, p: &Palette) {
-        egui::TopBottomPanel::top("vc-custom-titlebar")
-            .exact_height(38.0)
+    fn custom_titlebar(&mut self, root_ui: &mut Ui, p: &Palette) {
+        egui::Panel::top("vc-custom-titlebar")
+            .exact_size(38.0)
             .frame(egui::Frame::new().fill(p.sidebar).stroke(Stroke::new(1.0, p.border)))
-            .show(ctx, |ui| {
+            .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
                     if let Some(logo) = &self.logo {
@@ -83,18 +83,18 @@ impl VcApp {
                     let (_, rect) = ui.allocate_space(vec2(drag_width, 28.0));
                     let drag = ui.interact(rect, ui.id().with("window-drag"), Sense::click_and_drag());
                     if drag.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
 
                     if ui.button("×").on_hover_text("Закрыть").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                    let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
                     if ui.button(if maximized { "❐" } else { "□" }).on_hover_text(if maximized { "Восстановить" } else { "Развернуть" }).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     }
                     if ui.button("—").on_hover_text("Свернуть").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
                 });
             });
