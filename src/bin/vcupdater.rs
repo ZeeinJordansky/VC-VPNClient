@@ -29,7 +29,7 @@ fn run() -> Result<(), String> {
     vc::platform::message_box(
         "VCupdater",
         &format!(
-            "Версия {} загружена и проверена по SHA-256.\n\nЗакройте окно VC, затем нажмите OK для установки.",
+            "Версия {} загружена и проверена по SHA-256.\n\nЗакройте VC и нажмите OK для установки.",
             release.version
         ),
     );

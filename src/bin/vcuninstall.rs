@@ -16,6 +16,11 @@ fn run() -> Result<(), String> {
     let install_dir = executable.parent().ok_or("Не удалось определить папку приложения")?.to_path_buf();
     let (paths, _) = vc::storage::Paths::resolve(vc::storage::default_bootstrap_dir());
 
+    print!("Закройте VC, если приложение запущено, затем нажмите Enter: ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut closed = String::new();
+    io::stdin().read_line(&mut closed).map_err(|e| e.to_string())?;
+
     let keep_data = !std::env::args().any(|arg| arg == "--remove-data");
     let data_inside_install = is_inside(&paths.data_dir, &install_dir);
     if data_inside_install {
