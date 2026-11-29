@@ -399,6 +399,8 @@ pub struct Settings {
     /// TCP-режим остаётся доступен как диагностика; новые и старые установки
     /// по умолчанию используют проверку через реальный VPN-туннель.
     pub ping_mode_manual: bool,
+    /// Доступ к локальной веб-панели управления.
+    pub web_enabled: bool,
 }
 
 impl Default for Settings {
@@ -424,6 +426,7 @@ impl Default for Settings {
             core_fallback: true,
             ping_mode: PingMode::Real,
             ping_mode_manual: false,
+            web_enabled: false,
         }
     }
 }
