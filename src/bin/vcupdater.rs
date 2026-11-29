@@ -1,6 +1,5 @@
 //! Ручная проверка и установка обновления VC.
 
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -34,7 +33,11 @@ fn run() -> Result<(), String> {
         ),
     );
 
+    let instance_guard = vc::platform::acquire_single_instance()
+        .ok_or("VC всё ещё запущен. Закройте приложение и повторно нажмите OK в VCupdater.")?;
     vc::self_update::apply(&app)?;
+    drop(instance_guard);
+
     Command::new(&app)
         .spawn()
         .map_err(|e| format!("Обновление установлено, но VC не удалось запустить: {e}"))?;
