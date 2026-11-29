@@ -411,12 +411,14 @@ mod tests {
         };
         let config = build(&server, &options);
         let rules = config["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[1]["domain_suffix"][0], "example.org");
-        assert_eq!(rules[1]["outbound"], "direct");
-        assert_eq!(rules[2]["process_path"][0], "C:/Apps/browser.exe");
+        assert_eq!(rules[1]["protocol"], "dns");
+        assert_eq!(rules[1]["action"], "hijack-dns");
+        assert_eq!(rules[2]["domain_suffix"][0], "example.org");
         assert_eq!(rules[2]["outbound"], "direct");
-        assert_eq!(rules[3]["process_name"][0], "worker.exe");
+        assert_eq!(rules[3]["process_path"][0], "C:/Apps/browser.exe");
         assert_eq!(rules[3]["outbound"], "direct");
+        assert_eq!(rules[4]["process_name"][0], "worker.exe");
+        assert_eq!(rules[4]["outbound"], "direct");
     }
 
 }
