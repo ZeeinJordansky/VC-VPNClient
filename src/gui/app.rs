@@ -1,0 +1,793 @@
+//! Состояние приложения и обработка событий от рабочих потоков.
+//!
+//! Все долгие операции (подключение, подписки, пинг, загрузка ядра) выполняются
+//! в коротких потоках, которые завершаются сразу после работы и присылают
+//! результат через канал. Постоянных фоновых задач нет.
+
+use super::theme;
+use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use vc::connect::Session;
+use vc::core_update::Progress;
+use vc::model::{Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
+use vc::storage::Paths;
+use vc::subscription::FetchResult;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Servers,
+    Subscriptions,
+    Logs,
+    Settings,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum PingState {
+    Pending,
+    Ok(u32),
+    Err(String),
+}
+
+pub enum Event {
+    Ping(String, Result<u32, String>),
+    Connected(Result<Session, String>),
+    Subscription(String, Result<FetchResult, String>),
+    CoreInstalled(Result<String, String>),
+    CoreVersion(Option<String>),
+}
+
+pub enum Conn {
+    Idle,
+    Connecting { cancel: Arc<AtomicBool> },
+    Connected(Box<Session>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub until: Instant,
+}
+
+pub enum Dialog {
+    None,
+    AddServers { text: String },
+    EditServer { id: String, name: String, link: String, error: Option<String> },
+    ConfirmDeleteServer(String),
+    ConfirmDeleteSubscription(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    App,
+    Xray,
+}
+
+#[derive(Clone)]
+pub struct Notifier {
+    tx: Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Notifier {
+    pub fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        self.ctx.request_repaint();
+    }
+}
+
+pub struct VcApp {
+    pub paths: Paths,
+    pub settings: Settings,
+    saved_settings: Settings,
+    pub profiles: Profiles,
+    pub page: Page,
+    pub conn: Conn,
+    pub last_error: Option<String>,
+    pub pings: HashMap<String, PingState>,
+    pub toasts: Vec<Toast>,
+    pub dialog: Dialog,
+    pub updating_subs: HashSet<String>,
+    pub new_sub_name: String,
+    pub new_sub_url: String,
+    pub new_sub_error: Option<String>,
+    pub server_filter: String,
+    pub source_filter: Option<Option<String>>,
+    pub sort_by_ping: bool,
+    pub core_version: Option<String>,
+    pub core_path: Option<PathBuf>,
+    pub core_progress: Option<Arc<Progress>>,
+    pub log_kind: LogKind,
+    pub log_text: String,
+    pub log_loaded_for: Option<LogKind>,
+    pub is_admin: bool,
+    pub tun_dns_edit: String,
+    pub instance_guard: Option<vc::platform::InstanceGuard>,
+    pub logo: Option<egui::TextureHandle>,
+    pub reconnect_pending: bool,
+    pub close_requested: bool,
+    notifier: Notifier,
+    rx: Receiver<Event>,
+}
+
+impl VcApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: Paths, warning: Option<String>, guard: Option<vc::platform::InstanceGuard>) -> Self {
+        let settings = paths.load_settings();
+        let profiles = paths.load_profiles();
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, settings.theme);
+        let (tx, rx) = channel();
+        let notifier = Notifier { tx, ctx: cc.egui_ctx.clone() };
+        let logo = load_logo(&cc.egui_ctx);
+        let mut app = VcApp {
+            tun_dns_edit: settings.tun_dns.clone(),
+            saved_settings: settings.clone(),
+            settings,
+            profiles,
+            page: Page::Home,
+            conn: Conn::Idle,
+            last_error: None,
+            pings: HashMap::new(),
+            toasts: Vec::new(),
+            dialog: Dialog::None,
+            updating_subs: HashSet::new(),
+            new_sub_name: String::new(),
+            new_sub_url: String::new(),
+            new_sub_error: None,
+            server_filter: String::new(),
+            source_filter: None,
+            sort_by_ping: false,
+            core_version: None,
+            core_path: None,
+            core_progress: None,
+            log_kind: LogKind::App,
+            log_text: String::new(),
+            log_loaded_for: None,
+            is_admin: vc::platform::is_elevated(),
+            instance_guard: guard,
+            logo,
+            reconnect_pending: false,
+            close_requested: false,
+            notifier,
+            rx,
+            paths,
+        };
+        if let Some(w) = warning {
+            app.last_error = Some(w);
+        }
+        // Восстановление системного прокси после аварийного завершения прошлого сеанса.
+        match vc::sysproxy::restore(&app.paths.proxy_backup_file()) {
+            Ok(true) => app.toast("Системный прокси восстановлен после прошлого сеанса", ToastKind::Info),
+            Ok(false) => {}
+            Err(e) => log::error!("Не удалось восстановить прокси: {e}"),
+        }
+        // Конфигурация прошлого сеанса содержит ключи сервера — удаляем остатки после сбоя.
+        let _ = std::fs::remove_file(app.paths.runtime_dir().join("config.json"));
+        app.refresh_core_info();
+        log::info!("VC {} запущен, данные: {}", env!("CARGO_PKG_VERSION"), app.paths.data_dir.display());
+        app
+    }
+
+    pub fn palette(&self) -> theme::Palette {
+        theme::palette(self.settings.theme)
+    }
+
+    pub fn notifier(&self) -> Notifier {
+        self.notifier.clone()
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        let secs = if kind == ToastKind::Error { 7 } else { 4 };
+        self.toasts.push(Toast { text: text.into(), kind, until: Instant::now() + Duration::from_secs(secs) });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn save_profiles(&mut self) {
+        if let Err(e) = self.paths.save_profiles(&self.profiles) {
+            log::error!("Не удалось сохранить серверы: {e}");
+            self.toast(format!("Не удалось сохранить серверы: {e}"), ToastKind::Error);
+        }
+    }
+
+    /// Сохраняет настройки, только если они изменились.
+    pub fn save_settings_if_changed(&mut self) {
+        if self.settings == self.saved_settings {
+            return;
+        }
+        self.settings.sanitize();
+        match self.paths.save_settings(&self.settings) {
+            Ok(()) => self.saved_settings = self.settings.clone(),
+            Err(e) => {
+                log::error!("Не удалось сохранить настройки: {e}");
+                self.toast(format!("Не удалось сохранить настройки: {e}"), ToastKind::Error);
+                self.saved_settings = self.settings.clone();
+            }
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self.conn, Conn::Connected(_))
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.conn, Conn::Connecting { .. })
+    }
+
+    // ---------- Подключение ----------
+
+    pub fn toggle_connection(&mut self) {
+        match &mut self.conn {
+            Conn::Idle => self.connect(),
+            Conn::Connecting { cancel } => cancel.store(true, Ordering::SeqCst),
+            Conn::Connected(_) => self.disconnect(),
+        }
+    }
+
+    pub fn connect(&mut self) {
+        if !matches!(self.conn, Conn::Idle) {
+            return;
+        }
+        let Some(server) = self.profiles.selected_server().cloned() else {
+            self.toast("Сначала добавьте и выберите сервер", ToastKind::Error);
+            self.page = Page::Servers;
+            return;
+        };
+        if self.core_path.is_none() {
+            self.refresh_core_info();
+            if self.core_path.is_none() {
+                self.toast("Сначала скачайте ядро Xray (кнопка на этой странице или в «Настройках»)", ToastKind::Error);
+                return;
+            }
+        }
+        if self.settings.mode == VpnMode::Tun && !self.is_admin {
+            self.last_error = Some("Режим «Весь трафик» требует прав администратора. Нажмите «Перезапустить от имени администратора».".into());
+            return;
+        }
+        self.save_settings_if_changed();
+        self.last_error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.conn = Conn::Connecting { cancel: Arc::clone(&cancel) };
+        let settings = self.settings.clone();
+        let paths = self.paths.clone();
+        let n = self.notifier();
+        spawn("vc-connect", move || n.send(Event::Connected(vc::connect::connect(server, settings, paths, &cancel))));
+    }
+
+    pub fn disconnect(&mut self) {
+        if let Conn::Connected(mut s) = std::mem::replace(&mut self.conn, Conn::Idle) {
+            s.shutdown();
+        }
+    }
+
+    /// Применяет новый режим/сервер: при активном подключении — переподключение.
+    pub fn reconnect_if_connected(&mut self) {
+        if self.is_connected() {
+            self.disconnect();
+            self.connect();
+        } else if self.is_busy() {
+            self.reconnect_pending = true;
+        }
+    }
+
+    pub fn select_server(&mut self, id: &str) {
+        if self.profiles.selected.as_deref() == Some(id) {
+            return;
+        }
+        self.profiles.selected = Some(id.to_string());
+        self.save_profiles();
+        self.reconnect_if_connected();
+    }
+
+    // ---------- Импорт ----------
+
+    pub fn paste_from_clipboard(&mut self) {
+        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(text) => {
+                self.import_text(&text);
+            }
+            Err(_) => self.toast("Буфер обмена пуст или не содержит текста", ToastKind::Error),
+        }
+    }
+
+    pub fn clipboard_text() -> Option<String> {
+        arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()
+    }
+
+    pub fn copy_to_clipboard(&mut self, text: &str, what: &str) {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
+            Ok(()) => self.toast(format!("{what} скопирован(а) в буфер обмена"), ToastKind::Success),
+            Err(e) => self.toast(format!("Не удалось скопировать: {e}"), ToastKind::Error),
+        }
+    }
+
+    /// Импортирует ссылки серверов и адреса подписок из произвольного текста.
+    /// Возвращает `true`, если что-то добавлено.
+    pub fn import_text(&mut self, text: &str) -> bool {
+        if text.len() > 4 * 1024 * 1024 {
+            self.toast("Слишком большой текст для импорта", ToastKind::Error);
+            return false;
+        }
+        let batch = vc::uri::import_text(text);
+        let mut added = 0;
+        let mut duplicates = 0;
+        for s in batch.servers {
+            if self.profiles.add_manual_server(s) { added += 1 } else { duplicates += 1 }
+        }
+        let mut subs_added = 0;
+        for url in batch.subscription_urls {
+            if self.add_subscription(String::new(), url).is_ok() {
+                subs_added += 1;
+            }
+        }
+        if added > 0 {
+            self.save_profiles();
+        }
+        let mut parts = Vec::new();
+        if added > 0 {
+            parts.push(format!("серверов: {added}"));
+        }
+        if subs_added > 0 {
+            parts.push(format!("подписок: {subs_added}"));
+        }
+        if parts.is_empty() {
+            let reason = if duplicates > 0 { "Эти серверы уже есть в списке".to_string() } else { batch.errors.first().cloned().unwrap_or_else(|| "Не найдено ссылок".into()) };
+            self.toast(reason, ToastKind::Error);
+            false
+        } else {
+            let mut msg = format!("Добавлено — {}", parts.join(", "));
+            if batch.failed > 0 {
+                msg.push_str(&format!(". Пропущено строк: {}", batch.failed));
+            }
+            self.toast(msg, ToastKind::Success);
+            true
+        }
+    }
+
+    pub fn update_server(&mut self, id: &str, name: &str, link: &str) -> Result<(), String> {
+        let idx = self.profiles.servers.iter().position(|s| s.id == id).ok_or("Сервер не найден")?;
+        let current = &self.profiles.servers[idx];
+        let mut updated: Server = if link.trim() != current.share_link {
+            let mut s = vc::uri::parse_link(link)?;
+            s.id = current.id.clone();
+            s.subscription_id = current.subscription_id.clone();
+            s
+        } else {
+            current.clone()
+        };
+        let name = name.trim();
+        if !name.is_empty() {
+            updated.name = name.chars().take(120).collect();
+        }
+        self.profiles.servers[idx] = updated;
+        self.save_profiles();
+        if self.profiles.selected.as_deref() == Some(id) {
+            self.reconnect_if_connected();
+        }
+        Ok(())
+    }
+
+    pub fn delete_server(&mut self, id: &str) {
+        let was_active = matches!(&self.conn, Conn::Connected(s) if s.server_id == id);
+        if was_active {
+            self.disconnect();
+        }
+        self.profiles.remove_server(id);
+        self.pings.remove(id);
+        self.save_profiles();
+    }
+
+    // ---------- Подписки ----------
+
+    pub fn add_subscription(&mut self, name: String, url: String) -> Result<(), String> {
+        let url = vc::subscription::validate_url(&url)?;
+        if self.profiles.subscriptions.iter().any(|s| s.url == url) {
+            return Err("Такая подписка уже добавлена".into());
+        }
+        let name = name.trim().to_string();
+        let sub = Subscription {
+            id: new_id(),
+            name: if name.is_empty() { url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "Подписка".into()) } else { name },
+            url,
+            ..Default::default()
+        };
+        let id = sub.id.clone();
+        if sub.url.to_ascii_lowercase().starts_with("http://") {
+            self.toast("Подписка по http:// не шифруется: её могут подменить по пути. По возможности используйте https://", ToastKind::Info);
+        }
+        self.profiles.subscriptions.push(sub);
+        self.save_profiles();
+        self.update_subscription(&id);
+        Ok(())
+    }
+
+    fn proxy_for_requests(&self) -> Option<String> {
+        match &self.conn {
+            Conn::Connected(s) if s.mode == VpnMode::Proxy => Some(format!("http://127.0.0.1:{}", s.http_port)),
+            _ => None,
+        }
+    }
+
+    pub fn update_subscription(&mut self, id: &str) {
+        if self.updating_subs.contains(id) {
+            return;
+        }
+        let Some(sub) = self.profiles.subscriptions.iter().find(|s| s.id == id) else { return };
+        let url = sub.url.clone();
+        let id = id.to_string();
+        self.updating_subs.insert(id.clone());
+        let proxy = self.proxy_for_requests();
+        let n = self.notifier();
+        spawn("vc-sub", move || {
+            let r = vc::subscription::fetch(&url, proxy.as_deref());
+            n.send(Event::Subscription(id, r));
+        });
+    }
+
+    pub fn update_all_subscriptions(&mut self) {
+        let ids: Vec<String> = self.profiles.subscriptions.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            self.update_subscription(&id);
+        }
+    }
+
+    pub fn delete_subscription(&mut self, id: &str) {
+        let active_from_sub = matches!(&self.conn, Conn::Connected(s) if s.subscription_id.as_deref() == Some(id));
+        if active_from_sub {
+            self.disconnect();
+        }
+        self.profiles.remove_subscription(id);
+        self.prune_pings();
+        self.save_profiles();
+    }
+
+    // ---------- Пинг ----------
+
+    fn prune_pings(&mut self) {
+        let profiles = &self.profiles;
+        self.pings.retain(|id, _| profiles.server(id).is_some());
+    }
+
+    pub fn ping_servers(&mut self, ids: Vec<String>) {
+        let targets: Vec<(String, String, u16)> = ids
+            .into_iter()
+            .filter(|id| self.pings.get(id) != Some(&PingState::Pending))
+            .filter_map(|id| self.profiles.server(&id).map(|s| (id.clone(), s.address.clone(), s.port)))
+            .collect();
+        for (id, _, _) in &targets {
+            self.pings.insert(id.clone(), PingState::Pending);
+        }
+        let n = self.notifier();
+        let timeout = Duration::from_millis(self.settings.ping_timeout_ms);
+        // Сам пул потоков создаётся отдельным коротким потоком, чтобы не задерживать UI на DNS.
+        spawn("vc-ping-pool", move || {
+            let n2 = n.clone();
+            vc::ping::ping_many(targets, timeout, move |id, r| n2.send(Event::Ping(id, r)));
+        });
+    }
+
+    pub fn ping_all(&mut self) {
+        let ids = self.profiles.servers.iter().map(|s| s.id.clone()).collect();
+        self.ping_servers(ids);
+    }
+
+    // ---------- Ядро ----------
+
+    pub fn refresh_core_info(&mut self) {
+        self.core_path = vc::xray_process::locate(&self.paths.core_dir());
+        if let Some(path) = self.core_path.clone() {
+            let n = self.notifier();
+            spawn("vc-core-ver", move || n.send(Event::CoreVersion(vc::xray_process::version(&path))));
+        } else {
+            self.core_version = None;
+        }
+    }
+
+    pub fn install_core(&mut self) {
+        if self.core_progress.is_some() {
+            return;
+        }
+        if !matches!(self.conn, Conn::Idle) {
+            self.toast("Отключите VPN перед обновлением ядра", ToastKind::Error);
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        self.core_progress = Some(Arc::clone(&progress));
+        let dir = self.paths.core_dir();
+        let n = self.notifier();
+        let ctx = self.notifier.ctx.clone();
+        spawn("vc-core-dl", move || {
+            // Перерисовка прогресса — раз в 300 мс, только пока идёт загрузка.
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done2 = Arc::clone(&done);
+            let ticker = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+                while !done2.load(std::sync::atomic::Ordering::Relaxed) {
+                    ctx.request_repaint();
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            });
+            let r = vc::core_update::install(&dir, progress, None);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(t) = ticker {
+                let _ = t.join();
+            }
+            n.send(Event::CoreInstalled(r));
+        });
+    }
+
+    // ---------- Папка данных ----------
+
+    pub fn change_data_dir(&mut self) {
+        if !matches!(self.conn, Conn::Idle) {
+            self.toast("Отключите VPN перед сменой папки", ToastKind::Error);
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new().set_title("Папка для данных VC").set_directory(&self.paths.data_dir).pick_folder() else {
+            return;
+        };
+        let mut keep_existing = false;
+        if dir != self.paths.data_dir && vc::storage::has_vc_data(&dir) {
+            let use_label = "Использовать их".to_string();
+            let replace_label = "Заменить текущими".to_string();
+            let answer = rfd::MessageDialog::new()
+                .set_title("VC — VPNClient")
+                .set_description("В выбранной папке уже есть данные VC (настройки и серверы). Использовать их или заменить текущими?")
+                .set_buttons(rfd::MessageButtons::YesNoCancelCustom(use_label.clone(), replace_label.clone(), "Отмена".into()))
+                .show();
+            match answer {
+                rfd::MessageDialogResult::Custom(c) if c == use_label => keep_existing = true,
+                rfd::MessageDialogResult::Custom(c) if c == replace_label => {}
+                rfd::MessageDialogResult::Yes => keep_existing = true,
+                rfd::MessageDialogResult::No => {}
+                _ => return,
+            }
+        }
+        self.save_settings_if_changed();
+        match self.paths.relocate(&dir, keep_existing) {
+            Ok(new_paths) => {
+                if keep_existing {
+                    self.disconnect();
+                    self.settings = new_paths.load_settings();
+                    self.saved_settings = self.settings.clone();
+                    self.tun_dns_edit = self.settings.tun_dns.clone();
+                    self.profiles = new_paths.load_profiles();
+                    self.pings.clear();
+                    super::theme::apply(&self.notifier.ctx, self.settings.theme);
+                }
+                log::info!("Папка данных изменена: {}", new_paths.data_dir.display());
+                self.paths = new_paths;
+                vc::logger::init(&self.paths.app_log());
+                log::info!("Журнал продолжен в новой папке");
+                self.log_loaded_for = None;
+                self.refresh_core_info();
+                self.toast(format!("Данные теперь хранятся в {}", self.paths.data_dir.display()), ToastKind::Success);
+            }
+            Err(e) => self.toast(e, ToastKind::Error),
+        }
+    }
+
+    pub fn restart_as_admin(&mut self) {
+        if self.is_busy() {
+            self.toast("Дождитесь окончания подключения", ToastKind::Error);
+            return;
+        }
+        self.disconnect();
+        self.save_settings_if_changed();
+        // Освобождаем мьютекс единственного экземпляра, чтобы новый процесс смог стартовать.
+        self.instance_guard = None;
+        let args = if std::env::args().any(|a| a == "--renderer=wgpu") { "--elevated --renderer=wgpu" } else { "--elevated" };
+        match vc::platform::restart_elevated(args) {
+            Ok(()) => self.close_requested = true,
+            Err(e) => {
+                self.instance_guard = vc::platform::acquire_single_instance();
+                self.toast(e, ToastKind::Error);
+            }
+        }
+    }
+
+    pub fn load_log(&mut self) {
+        let path = match self.log_kind {
+            LogKind::App => self.paths.app_log(),
+            LogKind::Xray => self.paths.xray_log(),
+        };
+        self.log_text = match vc::storage::tail_file(&path, 256 * 1024) {
+            Ok(t) if t.trim().is_empty() => "Журнал пуст.".into(),
+            Ok(t) => t,
+            Err(_) => "Журнал ещё не создан.".into(),
+        };
+        self.log_loaded_for = Some(self.log_kind);
+    }
+
+    // ---------- События ----------
+
+    pub fn process_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::Ping(id, r) => {
+                    if self.profiles.server(&id).is_none() {
+                        continue; // сервер удалён, пока шёл пинг
+                    }
+                    let state = match r {
+                        Ok(ms) => PingState::Ok(ms),
+                        Err(e) => PingState::Err(e),
+                    };
+                    self.pings.insert(id, state);
+                }
+                Event::Connected(result) => {
+                    let cancel = matches!(&self.conn, Conn::Connecting { cancel } if cancel.load(Ordering::SeqCst));
+                    self.conn = Conn::Idle;
+                    match result {
+                        Ok(mut s) => {
+                            if cancel || self.close_requested {
+                                s.shutdown();
+                            } else {
+                                for note in std::mem::take(&mut s.notes) {
+                                    self.toast(note, ToastKind::Info);
+                                }
+                                self.conn = Conn::Connected(Box::new(s));
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("Подключение не удалось: {e}");
+                            if !cancel {
+                                self.last_error = Some(e);
+                            }
+                        }
+                    }
+                    if self.reconnect_pending {
+                        self.reconnect_pending = false;
+                        self.disconnect();
+                        if !cancel {
+                            self.connect();
+                        }
+                    }
+                }
+                Event::Subscription(id, result) => {
+                    self.updating_subs.remove(&id);
+                    if !self.profiles.subscriptions.iter().any(|s| s.id == id) {
+                        continue; // удалили, пока шло обновление
+                    }
+                    match result {
+                        Ok(fetch) => {
+                            let count = fetch.servers.len();
+                            let skipped = fetch.skipped;
+                            self.profiles.replace_subscription_servers(&id, fetch.servers);
+                            self.prune_pings();
+                            if let Conn::Connected(s) = &self.conn
+                                && self.profiles.server(&s.server_id).is_none()
+                            {
+                                self.toast("Текущего сервера больше нет в подписке. VPN работает до отключения.", ToastKind::Info);
+                            }
+                            if let Some(sub) = self.profiles.subscriptions.iter_mut().find(|s| s.id == id) {
+                                sub.updated_at = Some(unix_now());
+                                sub.user_info = fetch.user_info;
+                                sub.last_error = None;
+                                let default_name = url::Url::parse(&sub.url).ok().and_then(|u| u.host_str().map(str::to_string));
+                                if let Some(t) = fetch.title
+                                    && (sub.name.is_empty() || Some(&sub.name) == default_name.as_ref())
+                                {
+                                    sub.name = t;
+                                }
+                                let mut msg = format!("«{}»: серверов {count}", sub.name);
+                                if skipped > 0 {
+                                    msg.push_str(&format!(", пропущено {skipped}"));
+                                }
+                                self.toast(msg, ToastKind::Success);
+                            }
+                            self.save_profiles();
+                        }
+                        Err(e) => {
+                            if let Some(sub) = self.profiles.subscriptions.iter_mut().find(|s| s.id == id) {
+                                log::warn!("Подписка «{}» не обновлена: {e}", sub.name);
+                                let msg = format!("«{}»: {e}", sub.name);
+                                sub.last_error = Some(e);
+                                self.toast(msg, ToastKind::Error);
+                            }
+                            self.save_profiles();
+                        }
+                    }
+                }
+                Event::CoreInstalled(r) => {
+                    self.core_progress = None;
+                    match r {
+                        Ok(v) => {
+                            log::info!("Ядро xray {v} установлено");
+                            self.toast(format!("Ядро Xray {v} установлено"), ToastKind::Success);
+                        }
+                        Err(e) => {
+                            log::error!("Установка ядра: {e}");
+                            self.toast(e, ToastKind::Error);
+                        }
+                    }
+                    self.refresh_core_info();
+                }
+                Event::CoreVersion(v) => self.core_version = v,
+            }
+        }
+    }
+
+    /// Проверка состояния ядра; вызывается каждый кадр, сама операция — неблокирующая.
+    pub fn watch_session(&mut self, ctx: &egui::Context) {
+        if let Conn::Connected(s) = &mut self.conn {
+            if let Some(reason) = s.check() {
+                log::error!("{reason}");
+                s.shutdown();
+                self.conn = Conn::Idle;
+                self.last_error = Some(reason);
+            } else {
+                // Таймер на главной обновляется раз в секунду; в остальных случаях
+                // (свёрнуто, другая страница) хватает редкой проверки, жив ли xray.
+                let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+                let secs = if self.page == Page::Home && !minimized { 1 } else { 5 };
+                ctx.request_repaint_after(Duration::from_secs(secs));
+            }
+        }
+        let now = Instant::now();
+        self.toasts.retain(|t| t.until > now);
+        if let Some(next) = self.toasts.iter().map(|t| t.until).min() {
+            ctx.request_repaint_after(next.saturating_duration_since(now));
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.disconnect();
+        self.finish_pending_connect();
+        self.save_settings_if_changed();
+        log::info!("VC завершает работу");
+    }
+}
+
+impl VcApp {
+    /// Если подключение ещё идёт — отменяет его и ждёт результат рабочего потока,
+    /// чтобы не оставить запущенное ядро или включённый системный прокси.
+    fn finish_pending_connect(&mut self) {
+        let Conn::Connecting { cancel } = &self.conn else { return };
+        cancel.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.rx.recv_timeout(left) {
+                Ok(Event::Connected(r)) => {
+                    if let Ok(mut s) = r {
+                        s.shutdown();
+                    }
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        self.conn = Conn::Idle;
+    }
+}
+
+pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(f) {
+        log::error!("Не удалось запустить поток {name}: {e}");
+    }
+}
+
+fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(include_bytes!("../../assets/logo_128.png")).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture("vc-logo", color, egui::TextureOptions::LINEAR))
+}
+
+pub fn window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../../assets/logo_128.png")).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(egui::IconData { rgba: img.into_raw(), width: w, height: h })
+}

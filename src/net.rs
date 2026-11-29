@@ -1,0 +1,46 @@
+//! HTTP-клиент для подписок и загрузки ядра.
+//!
+//! Таймауты обязательны: без них зависший сервер подписки «подвесил» бы операцию навсегда.
+
+use std::time::Duration;
+
+/// Создаёт агент. Если VPN уже работает в режиме прокси, запросы можно пустить
+/// через локальный HTTP-порт xray — это помогает, когда адрес подписки заблокирован.
+pub fn agent(total_timeout: Duration, via_proxy: Option<&str>) -> Result<ureq::Agent, String> {
+    agent_with(total_timeout, via_proxy, true)
+}
+
+/// `https_only` запрещает переход на http:// (в том числе через редирект).
+pub fn agent_with(total_timeout: Duration, via_proxy: Option<&str>, https_only: bool) -> Result<ureq::Agent, String> {
+    let proxy = match via_proxy {
+        Some(p) => Some(ureq::Proxy::new(p).map_err(|e| format!("Некорректный прокси: {e}"))?),
+        None => None,
+    };
+    let cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(total_timeout))
+        .max_redirects(5)
+        .https_only(https_only)
+        // Многие панели (Marzban, 3x-ui, Remnawave) отдают список ссылок только
+        // клиентам с совместимым User-Agent.
+        .user_agent(concat!("v2rayN/7.0 VC-VPNClient/", env!("CARGO_PKG_VERSION")))
+        .proxy(proxy)
+        .build();
+    Ok(cfg.new_agent())
+}
+
+pub fn describe_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(code) => format!("сервер ответил кодом {code}"),
+        ureq::Error::Timeout(_) => "превышено время ожидания".into(),
+        ureq::Error::BodyExceedsLimit(_) => "ответ слишком большой".into(),
+        ureq::Error::HostNotFound => "адрес не найден (DNS)".into(),
+        ureq::Error::ConnectionFailed => "не удалось подключиться".into(),
+        ureq::Error::Io(io) => format!("ошибка сети: {io}"),
+        ureq::Error::RequireHttpsOnly(_) => "переадресация на незащищённый http:// запрещена".into(),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "ошибка TLS-сертификата сервера".into(),
+        ureq::Error::TooManyRedirects => "слишком много переадресаций".into(),
+        // Текст прочих ошибок может содержать адрес с токеном — не показываем его.
+        _ => "ошибка запроса".into(),
+    }
+}

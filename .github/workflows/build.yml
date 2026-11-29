@@ -1,0 +1,96 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Версия ядра для архива «всё в одном». Обновляется вручную после проверки.
+  XRAY_VERSION: v26.11.9
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Download Xray-core (checked by SHA2-256)
+        shell: pwsh
+        run: |
+          $base = "https://github.com/XTLS/Xray-core/releases/download/$env:XRAY_VERSION"
+          Invoke-WebRequest "$base/Xray-windows-64.zip" -OutFile xray.zip
+          Invoke-WebRequest "$base/Xray-windows-64.zip.dgst" -OutFile xray.dgst
+          $line = Select-String -Path xray.dgst -Pattern '^SHA2-256=\s*([0-9a-fA-F]{64})' | Select-Object -First 1
+          if (-not $line) { throw "SHA2-256 not found in .dgst" }
+          $expected = $line.Matches[0].Groups[1].Value.ToLower()
+          $actual = (Get-FileHash xray.zip -Algorithm SHA256).Hash.ToLower()
+          if ($expected -ne $actual) { throw "SHA256 mismatch: $actual != $expected" }
+          Expand-Archive xray.zip -DestinationPath xray
+
+      - name: Tests (with real xray.exe)
+        shell: pwsh
+        run: |
+          $env:XRAY_TEST_BIN = (Resolve-Path xray/xray.exe).Path
+          $env:XRAY_TEST_ZIP = (Resolve-Path xray.zip).Path
+          cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build release
+        run: cargo build --locked --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
+          New-Item -ItemType Directory -Force dist/VC-VPNClient/core | Out-Null
+          Copy-Item target/release/VC.exe dist/VC-VPNClient/
+          foreach ($f in "xray.exe","wintun.dll","geoip.dat","geosite.dat") { Copy-Item "xray/$f" dist/VC-VPNClient/core/ }
+          Copy-Item xray/LICENSE dist/VC-VPNClient/core/LICENSE-xray.txt
+          Copy-Item xray/LICENSE-Wintun dist/VC-VPNClient/core/LICENSE-wintun.txt
+          Copy-Item LICENSE dist/VC-VPNClient/LICENSE.txt
+          Compress-Archive -Path dist/VC-VPNClient -DestinationPath "dist/VC-VPNClient-$ver-windows-x64.zip"
+          Copy-Item target/release/VC.exe dist/VC.exe
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VC-VPNClient-windows-x64
+          path: |
+            dist/VC.exe
+            dist/*.zip
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:GITHUB_REF_NAME --title "VC - VPNClient $env:GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          }
+          gh release upload $env:GITHUB_REF_NAME dist/VC.exe $zip.FullName --clobber
