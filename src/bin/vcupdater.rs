@@ -39,6 +39,7 @@ fn run() -> Result<(), String> {
     drop(instance_guard);
 
     Command::new(&app)
+        .arg("--updated")
         .spawn()
         .map_err(|e| format!("Обновление установлено, но VC не удалось запустить: {e}"))?;
     vc::platform::message_box("VCupdater", &format!("VC успешно обновлён до версии {}.", release.version));
