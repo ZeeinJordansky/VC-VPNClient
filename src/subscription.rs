@@ -26,6 +26,8 @@ pub struct FetchResult {
     pub servers: Vec<Server>,
     pub skipped: usize,
     pub title: Option<String>,
+    pub description: Option<String>,
+    pub parse_errors: Vec<String>,
     pub user_info: Option<UserInfo>,
 }
 
@@ -49,6 +51,7 @@ pub fn fetch(url: &str, via_proxy: Option<&str>) -> Result<FetchResult, String> 
     let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
     let user_info = header("subscription-userinfo").map(|h| parse_user_info(&h));
     let title = header("profile-title").and_then(|t| decode_title(&t));
+    let description = header("profile-description").and_then(|t| decode_description(&t));
     let body = resp
         .body_mut()
         .with_config()
@@ -58,6 +61,7 @@ pub fn fetch(url: &str, via_proxy: Option<&str>) -> Result<FetchResult, String> 
     let mut result = parse_body(&body)?;
     result.user_info = user_info;
     result.title = title;
+    result.description = description;
     Ok(result)
 }
 
@@ -65,6 +69,7 @@ pub fn parse_body(body: &str) -> Result<FetchResult, String> {
     let batch = uri::import_text(body);
     let mut servers = batch.servers;
     let mut skipped = batch.failed + batch.subscription_urls.len();
+    let parse_errors = batch.errors.into_iter().take(5).collect();
     if servers.len() > MAX_SERVERS {
         skipped += servers.len() - MAX_SERVERS;
         servers.truncate(MAX_SERVERS);
@@ -79,7 +84,7 @@ pub fn parse_body(body: &str) -> Result<FetchResult, String> {
         };
         return Err(hint.to_string());
     }
-    Ok(FetchResult { servers, skipped, title: None, user_info: None })
+    Ok(FetchResult { servers, skipped, title: None, description: None, parse_errors, user_info: None })
 }
 
 /// `upload=1; download=2; total=3; expire=1700000000`
@@ -101,13 +106,25 @@ pub fn parse_user_info(h: &str) -> UserInfo {
 
 /// `profile-title` бывает обычной строкой или `base64:...`.
 fn decode_title(t: &str) -> Option<String> {
+    decode_profile_text(t, 64, false)
+}
+
+fn decode_description(t: &str) -> Option<String> {
+    decode_profile_text(t, 512, true)
+}
+
+fn decode_profile_text(t: &str, max_chars: usize, allow_newlines: bool) -> Option<String> {
     let t = t.trim();
-    let title = match t.strip_prefix("base64:") {
+    let text = match t.strip_prefix("base64:") {
         Some(b) => String::from_utf8(uri::decode_base64_lenient(b)?).ok()?,
         None => t.to_string(),
     };
-    let title: String = title.chars().filter(|c| !c.is_control()).take(64).collect();
-    (!title.trim().is_empty()).then(|| title.trim().to_string())
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() || (allow_newlines && matches!(*c, '\n' | '\t')))
+        .take(max_chars)
+        .collect();
+    (!text.trim().is_empty()).then(|| text.trim().to_string())
 }
 
 #[cfg(test)]
@@ -128,6 +145,13 @@ mod tests {
         assert_eq!(decode_title("base64:0JzQvtGPINC/0L7QtNC/0LjRgdC60LA="), Some("Моя подписка".into()));
         assert_eq!(decode_title("  Plain "), Some("Plain".into()));
         assert_eq!(decode_title(""), None);
+    }
+
+    #[test]
+    fn profile_description_is_decoded_and_bounded() {
+        assert_eq!(decode_description("Политика провайдера"), Some("Политика провайдера".into()));
+        assert_eq!(decode_description("base64:0J/RgNC40LLQtdGC"), Some("Привет".into()));
+        assert!(decode_description("  ").is_none());
     }
 
     #[test]

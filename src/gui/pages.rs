@@ -124,7 +124,7 @@ impl VcApp {
     // ---------------- Подключение ----------------
 
     fn page_home(&mut self, ui: &mut Ui, p: &Palette) {
-        widgets::page_header(ui, p, "Подключение", "Включение VPN, режим работы и сетевая карта");
+        widgets::page_header(ui, p, "Подключение", "Включение VPN, режим работы и IP-адреса");
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.home_banners(ui, p);
             ui.add_space(4.0);
@@ -282,7 +282,7 @@ impl VcApp {
         ui.add_space(6.0);
         let desc = match self.settings.mode {
             VpnMode::Proxy => "Через VPN идут программы, использующие системный прокси Windows (браузеры и большинство приложений).",
-            VpnMode::Tun => "Весь трафик компьютера идёт через виртуальный адаптер VC-TUN. Нужны права администратора.",
+            VpnMode::Tun => "Весь трафик компьютера идёт через виртуальный адаптер VC-VPN-TUN. Нужны права администратора.",
         };
         ui.add(egui::Label::new(RichText::new(desc).color(p.muted).size(12.5)).wrap().halign(Align::Center));
     }
@@ -292,7 +292,7 @@ impl VcApp {
         let mut copy: Option<String> = None;
         widgets::card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Сетевая карта").font(strong(15.0)).color(p.text));
+                ui.label(RichText::new("IP-адреса").font(strong(15.0)).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !self.settings.show_ip_info {
                         return;
@@ -649,15 +649,26 @@ impl VcApp {
                             ui.spacing_mut().item_spacing.y = 3.0;
                             ui.add(egui::Label::new(RichText::new(&sub.name).font(strong(15.0)).color(p.text)).truncate());
                             ui.label(RichText::new(widgets::mask_url(&sub.url)).color(p.muted).size(12.5).monospace());
+                            if let Some(description) = sub.description.as_deref().filter(|v| !v.trim().is_empty()) {
+                                ui.add(egui::Label::new(RichText::new(description).color(p.muted).size(12.5)).wrap());
+                            }
                             let mut info = vec![format!("серверов: {count}")];
                             match sub.updated_at {
                                 Some(t) => info.push(format!("обновлено {}", widgets::ago(t))),
                                 None => info.push("ещё не обновлялась".into()),
                             }
                             if let Some(u) = &sub.user_info {
-                                let used = u.upload.unwrap_or(0) + u.download.unwrap_or(0);
+                                let used = u.upload.unwrap_or(0).saturating_add(u.download.unwrap_or(0));
                                 match u.total {
-                                    Some(t) if t > 0 => info.push(format!("трафик {} из {}", widgets::human_bytes(used), widgets::human_bytes(t))),
+                                    Some(t) if t > 0 => {
+                                        info.push(format!("трафик {} из {}", widgets::human_bytes(used), widgets::human_bytes(t)));
+                                        let fraction = (used as f64 / t as f64).clamp(0.0, 1.0) as f32;
+                                        ui.add(
+                                            egui::ProgressBar::new(fraction)
+                                                .desired_width(280.0)
+                                                .text(format!("{:.0}% · {} / {}", fraction * 100.0, widgets::human_bytes(used), widgets::human_bytes(t))),
+                                        );
+                                    },
                                     _ if used > 0 => info.push(format!("трафик {}", widgets::human_bytes(used))),
                                     _ => {}
                                 }
@@ -666,6 +677,9 @@ impl VcApp {
                                 }
                             }
                             ui.label(RichText::new(info.join(" · ")).color(p.muted).size(12.5));
+                            for error in sub.parse_errors.iter().take(3) {
+                                ui.add(egui::Label::new(RichText::new(format!("Пропущена запись: {error}")).color(p.muted).size(12.0)).wrap());
+                            }
                             if let Some(e) = &sub.last_error {
                                 ui.add(egui::Label::new(RichText::new(format!("Ошибка: {e}")).color(p.danger).size(12.5)).wrap());
                             }
@@ -793,12 +807,13 @@ impl VcApp {
                     ui.label("Пинг");
                     ui.vertical(|ui| {
                         let mut mode = self.settings.ping_mode;
-                        if widgets::segmented(ui, p, &mut mode, &[(PingMode::Tcp, "TCP"), (PingMode::Real, "Реальная задержка")], true) {
+                        if widgets::segmented(ui, p, &mut mode, &[(PingMode::Tcp, "TCP-порт"), (PingMode::Real, "Через VPN")], true) {
                             self.settings.ping_mode = mode;
+                            self.settings.ping_mode_manual = true;
                         }
                         let hint = match mode {
-                            PingMode::Tcp => "Время соединения с сервером. Для Hysteria, TUIC и WireGuard — всегда реальная задержка.",
-                            PingMode::Real => "HTTP-запрос через каждый сервер (ядро запускается на время проверки).",
+                            PingMode::Tcp => "Диагностика TCP-порта: не подтверждает работоспособность VPN-туннеля.",
+                            PingMode::Real => "Проверка HTTP-ответа через каждый сервер (ядро запускается на время проверки).",
                         };
                         ui.label(RichText::new(hint).size(12.0).color(p.muted));
                     });
@@ -820,7 +835,7 @@ impl VcApp {
             });
             ui.add_space(12.0);
 
-            widgets::section_label(ui, p, "Сетевая карта");
+            widgets::section_label(ui, p, "IP-адреса");
             widgets::card(ui, p, |ui| {
                 if ui.checkbox(&mut self.settings.show_ip_info, "Определять IP-адрес и местоположение").changed() {
                     if self.settings.show_ip_info {
@@ -881,6 +896,22 @@ impl VcApp {
                         ui.label(RichText::new(if self.is_admin { "Запущено с правами администратора" } else { "Запущено без прав администратора" }).color(p.muted).size(12.5));
                     });
                 });
+            });
+            ui.add_space(12.0);
+
+            widgets::section_label(ui, p, "Информация");
+            widgets::card(ui, p, |ui| {
+                ui.label(RichText::new("Политика конфиденциальности").font(strong(14.0)).color(p.text));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Настройки, серверы, адреса подписок и журналы сохраняются локально в выбранной папке VC. Приложение не запрашивает ФИО, номер телефона или адрес электронной почты.").color(p.muted).size(12.5));
+                ui.add_space(4.0);
+                ui.label(RichText::new("При обновлении подписки VC обращается к URL, который вы добавили. При проверке обновлений приложения и загрузке ядер используются GitHub Releases.").color(p.muted).size(12.5));
+                ui.add_space(4.0);
+                ui.label(RichText::new("При включённом определении IP запрос отправляется в ipwho.is, а при недоступности — в ip.sb или ipinfo.io. Эти сервисы получают IP-адрес вашего подключения.").color(p.muted).size(12.5));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Проверка реальной задержки отправляет запрос к cp.cloudflare.com через выбранный VPN-сервер.").color(p.muted).size(12.5));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Не передавайте журналы и файлы конфигурации третьим лицам без проверки: в них могут содержаться адреса серверов и технические сведения о подключении.").color(p.muted).size(12.5));
             });
             ui.add_space(8.0);
         });

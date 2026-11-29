@@ -84,23 +84,34 @@ pub fn import_text(text: &str) -> ImportBatch {
 
     for (n, line) in body.lines().map(str::trim).enumerate().filter(|(_, l)| !l.is_empty()) {
         let line_no = n + 1;
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            if url::Url::parse(line).is_ok() && line.len() <= 4096 && batch.subscription_urls.len() < MAX_SUBSCRIPTION_URLS {
-                batch.subscription_urls.push(line.to_string());
-            } else {
-                batch.fail(|| format!("Строка {line_no}: некорректный адрес подписки"));
+        // Провайдеры нередко отдают несколько ссылок в одной строке, а
+        // некоторые форматы оборачивают URI в кавычки или YAML-список.
+        for raw in line.split_whitespace() {
+            let token = raw
+                .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '[' | '{' | '(' | '-' | '*'))
+                .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ']' | '}' | ')'));
+            if token.is_empty() || !token.contains("://") {
+                continue;
             }
-            continue;
-        }
-        if batch.servers.len() >= MAX_IMPORT_SERVERS {
-            batch.failed += 1;
-            continue;
-        }
-        match parse_link(line) {
-            Ok(s) => batch.servers.push(s),
-            // В сообщение не попадает сама ссылка: в ней UUID/пароль.
-            Err(e) => batch.fail(|| format!("Строка {line_no} ({}): {e}", scheme_of(line))),
+
+            let lower = token.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                if url::Url::parse(token).is_ok() && token.len() <= 4096 && batch.subscription_urls.len() < MAX_SUBSCRIPTION_URLS {
+                    batch.subscription_urls.push(token.to_string());
+                } else {
+                    batch.fail(|| format!("Строка {line_no}: некорректный адрес подписки"));
+                }
+                continue;
+            }
+            if batch.servers.len() >= MAX_IMPORT_SERVERS {
+                batch.failed += 1;
+                continue;
+            }
+            match parse_link(token) {
+                Ok(s) => batch.servers.push(s),
+                // В сообщение не попадает сама ссылка: в ней UUID/пароль.
+                Err(e) => batch.fail(|| format!("Строка {line_no} ({}): {e}", scheme_of(token))),
+            }
         }
     }
     batch
@@ -890,6 +901,17 @@ fn parse_ssr(link: &str) -> Result<Server, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_accepts_wrapped_multiple_links_on_one_line() {
+        let a = format!("vless://{UUID}@one.example:443?security=tls#one");
+        let b = "trojan://secret@two.example:443#two";
+        let input = format!("- \"{a}\" {b},");
+        let batch = import_text(&input);
+        assert_eq!(batch.servers.len(), 2, "{:?}", batch.errors);
+        assert_eq!(batch.servers[0].name, "one");
+        assert_eq!(batch.servers[1].name, "two");
+    }
 
     #[test]
     fn import_is_bounded_and_hides_secrets() {

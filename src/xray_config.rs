@@ -8,7 +8,7 @@ use crate::model::{Protocol, Server, VpnMode};
 use serde_json::{Map, Value, json};
 use std::net::IpAddr;
 
-pub const TUN_NAME: &str = "VC-TUN";
+pub const TUN_NAME: &str = "VC-VPN-TUN";
 
 /// Адреса, которые не нужно отправлять в туннель при включённом «обходе локальной сети».
 pub const PRIVATE_CIDRS: [&str; 9] = [

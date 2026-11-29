@@ -204,6 +204,10 @@ pub struct Subscription {
     pub updated_at: Option<u64>,
     pub user_info: Option<UserInfo>,
     pub last_error: Option<String>,
+    /// Описание из profile-description заголовка провайдера.
+    pub description: Option<String>,
+    /// Несколько причин, по которым отдельные записи подписки были пропущены.
+    pub parse_errors: Vec<String>,
     /// Время последней попытки обновления (в том числе неудачной) — чтобы
     /// автообновление не повторяло запрос к недоступному серверу каждую минуту.
     pub attempted_at: Option<u64>,
@@ -383,7 +387,7 @@ pub struct Settings {
     /// Автоматическая проверка и загрузка новых версий VC.
     pub auto_update_app: bool,
     pub app_update_checked_at: Option<u64>,
-    /// Определять IP и местоположение для сетевой карты.
+    /// Определять внешний IP и местоположение.
     pub show_ip_info: bool,
     /// Завершать оставшийся без VC процесс xray при запуске.
     pub kill_stale_xray: bool,
@@ -392,6 +396,9 @@ pub struct Settings {
     /// Брать другое установленное ядро, если выбранное не поддерживает сервер.
     pub core_fallback: bool,
     pub ping_mode: PingMode,
+    /// TCP-режим остаётся доступен как диагностика; новые и старые установки
+    /// по умолчанию используют проверку через реальный VPN-туннель.
+    pub ping_mode_manual: bool,
 }
 
 impl Default for Settings {
@@ -415,7 +422,8 @@ impl Default for Settings {
             kill_stale_xray: true,
             core: CoreKind::Xray,
             core_fallback: true,
-            ping_mode: PingMode::Tcp,
+            ping_mode: PingMode::Real,
+            ping_mode_manual: false,
         }
     }
 }
@@ -441,6 +449,9 @@ impl Settings {
         }
         self.ping_timeout_ms = self.ping_timeout_ms.clamp(500, 10_000);
         self.sub_update_hours = self.sub_update_hours.clamp(1, SUB_UPDATE_MAX_HOURS);
+        if !self.ping_mode_manual {
+            self.ping_mode = PingMode::Real;
+        }
         if self.tun_dns.trim().parse::<std::net::IpAddr>().is_err() {
             self.tun_dns = "1.1.1.1".into();
         }
@@ -529,6 +540,17 @@ mod tests {
         let mut s = Settings { sub_update_hours: 0, ..Default::default() };
         s.sanitize();
         assert_eq!(s.sub_update_hours, 1);
+    }
+
+    #[test]
+    fn legacy_ping_mode_migrates_but_explicit_choice_is_kept() {
+        let mut legacy: Settings = serde_json::from_str(r#"{"ping_mode":"tcp"}"#).unwrap();
+        legacy.sanitize();
+        assert_eq!(legacy.ping_mode, PingMode::Real);
+
+        let mut manual = Settings { ping_mode: PingMode::Tcp, ping_mode_manual: true, ..Default::default() };
+        manual.sanitize();
+        assert_eq!(manual.ping_mode, PingMode::Tcp);
     }
 
     #[test]

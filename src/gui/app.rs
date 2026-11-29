@@ -820,6 +820,8 @@ impl VcApp {
                         Ok(fetch) => {
                             let count = fetch.servers.len();
                             let skipped = fetch.skipped;
+                            let description = fetch.description.clone();
+                            let parse_errors = fetch.parse_errors.clone();
                             self.profiles.replace_subscription_servers(&id, fetch.servers);
                             self.prune_pings();
                             if let Conn::Connected(s) = &self.conn
@@ -830,6 +832,8 @@ impl VcApp {
                             if let Some(sub) = self.profiles.subscriptions.iter_mut().find(|s| s.id == id) {
                                 sub.updated_at = Some(unix_now());
                                 sub.user_info = fetch.user_info;
+                                sub.description = description;
+                                sub.parse_errors = parse_errors;
                                 sub.last_error = None;
                                 let default_name = url::Url::parse(&sub.url).ok().and_then(|u| u.host_str().map(str::to_string));
                                 if let Some(t) = fetch.title

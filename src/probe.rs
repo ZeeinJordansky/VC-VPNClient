@@ -68,15 +68,37 @@ pub fn http_via_socks(port: u16, timeout: Duration) -> Result<u32, String> {
     s.read_exact(&mut rest).map_err(io)?;
     s.write_all(format!("GET /generate_204 HTTP/1.1\r\nHost: {TEST_HOST}\r\nUser-Agent: VC\r\nConnection: close\r\n\r\n").as_bytes())
         .map_err(io)?;
-    let mut line = [0u8; 12];
-    s.read_exact(&mut line).map_err(io)?;
-    if !line.starts_with(b"HTTP/1.") {
-        return Err("сервер вернул не HTTP".into());
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let mut byte = [0u8; 1];
+        s.read_exact(&mut byte).map_err(io)?;
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+        if line.len() >= 256 {
+            return Err("слишком длинная строка HTTP-ответа".into());
+        }
     }
+    let status_line = String::from_utf8_lossy(&line);
+    validate_probe_status(&status_line)?;
     if start.elapsed() > timeout {
         return Err("таймаут".into());
     }
     Ok((start.elapsed().as_millis().min(u32::MAX as u128) as u32).max(1))
+}
+
+fn validate_probe_status(line: &str) -> Result<(), String> {
+    let mut parts = line.split_ascii_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let status = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") || status.len() != 3 || !status.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("сервер вернул некорректный HTTP-ответ".into());
+    }
+    if status != "204" {
+        return Err(format!("сервер вернул HTTP {status}, ожидался 204"));
+    }
+    Ok(())
 }
 
 fn free_ports(n: usize) -> Result<Vec<u16>, String> {
@@ -244,6 +266,13 @@ mod tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn probe_requires_success_status_not_just_http() {
+        assert!(validate_probe_status("HTTP/1.1 204 No Content\r\n").is_ok());
+        assert!(validate_probe_status("HTTP/1.1 200 OK\r\n").unwrap_err().contains("200"));
+        assert!(validate_probe_status("garbage").is_err());
     }
 
     #[test]
