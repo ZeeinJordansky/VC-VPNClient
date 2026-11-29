@@ -253,8 +253,12 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (request_tx, request_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let _ = ready_tx.send(());
             for mut c in l.incoming().flatten().take(1) {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
                 let mut b = [0u8; 3];
                 if c.read_exact(&mut b).is_err() || c.write_all(&[5, 0]).is_err() {
                     let _ = request_tx.send(false);
@@ -283,6 +287,7 @@ mod tests {
                 let _ = request_tx.send(host_ok && request_ok && response_ok);
             }
         });
+        ready_rx.recv_timeout(Duration::from_secs(5)).expect("fake SOCKS server did not start");
         (port, request_rx)
     }
 
@@ -296,9 +301,9 @@ mod tests {
     #[test]
     fn socks_http_probe() {
         let (port, request_rx) = fake_socks();
-        let result = http_via_socks(port, Duration::from_secs(3));
+        let result = http_via_socks(port, Duration::from_secs(5));
         assert!(result.is_ok(), "probe failed: {result:?}");
-        assert!(request_rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false), "SOCKS server received an unexpected request");
+        assert!(request_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false), "SOCKS server received an unexpected request");
         let closed = free_ports(1).unwrap()[0];
         assert!(http_via_socks(closed, Duration::from_secs(1)).is_err());
     }
