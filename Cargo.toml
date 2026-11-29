@@ -1,6 +1,6 @@
 [package]
 name = "vc"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "VC - VPNClient: VPN-клиент для Windows на базе Xray-core"
 license = "MIT"
@@ -16,6 +16,14 @@ path = "src/main.rs"
 [[bin]]
 name = "vclient"
 path = "src/bin/vclient.rs"
+
+[[bin]]
+name = "VCupdater"
+path = "src/bin/vcupdater.rs"
+
+[[bin]]
+name = "VCuninstall"
+path = "src/bin/vcuninstall.rs"
 
 [dependencies]
 arboard = "3.7.0"
