@@ -278,7 +278,8 @@ mod tests {
     #[test]
     fn socks_http_probe() {
         let port = fake_socks();
-        assert!(http_via_socks(port, Duration::from_secs(3)).is_ok());
+        let result = http_via_socks(port, Duration::from_secs(3));
+        assert!(result.is_ok(), "probe failed: {result:?}");
         let closed = free_ports(1).unwrap()[0];
         assert!(http_via_socks(closed, Duration::from_secs(1)).is_err());
     }

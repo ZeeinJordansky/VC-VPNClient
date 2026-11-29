@@ -86,6 +86,7 @@ pub fn import_text(text: &str) -> ImportBatch {
         let line_no = n + 1;
         // Провайдеры нередко отдают несколько ссылок в одной строке, а
         // некоторые форматы оборачивают URI в кавычки или YAML-список.
+        let mut found_link = false;
         for raw in line.split_whitespace() {
             let token = raw
                 .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '[' | '{' | '(' | '-' | '*'))
@@ -94,6 +95,7 @@ pub fn import_text(text: &str) -> ImportBatch {
                 continue;
             }
 
+            found_link = true;
             let lower = token.to_ascii_lowercase();
             if lower.starts_with("http://") || lower.starts_with("https://") {
                 if url::Url::parse(token).is_ok() && token.len() <= 4096 && batch.subscription_urls.len() < MAX_SUBSCRIPTION_URLS {
@@ -112,6 +114,9 @@ pub fn import_text(text: &str) -> ImportBatch {
                 // В сообщение не попадает сама ссылка: в ней UUID/пароль.
                 Err(e) => batch.fail(|| format!("Строка {line_no} ({}): {e}", scheme_of(token))),
             }
+        }
+        if !found_link {
+            batch.fail(|| format!("Строка {line_no}: не найдены ссылки"));
         }
     }
     batch
