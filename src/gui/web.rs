@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -58,6 +58,8 @@ impl WebServer {
         let enabled_for_thread = Arc::clone(&enabled_flag);
         let stopping_for_thread = Arc::clone(&stopping);
         let notifier_for_thread = notifier.clone();
+        let active_requests = Arc::new(AtomicUsize::new(0));
+        let active_for_thread = Arc::clone(&active_requests);
         let server_thread = match thread::Builder::new().name("vc-web-server".into()).spawn(move || {
             while !stopping_for_thread.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -67,10 +69,23 @@ impl WebServer {
                         }
                         let enabled = Arc::clone(&enabled_for_thread);
                         let token = Arc::clone(&token_for_thread);
+                        let active = active_for_thread.fetch_add(1, Ordering::AcqRel);
+                        if active >= 8 {
+                            active_for_thread.fetch_sub(1, Ordering::AcqRel);
+                            let mut stream = stream;
+                            respond(&mut stream, 503, "text/plain; charset=utf-8", "Too many local requests", None);
+                            continue;
+                        }
+                        let active_slot = Arc::clone(&active_for_thread);
+                        let active_on_error = Arc::clone(&active_for_thread);
                         let notifier = notifier_for_thread.clone();
-                        let _ = thread::Builder::new().name("vc-web-request".into()).spawn(move || {
+                        if let Err(error) = thread::Builder::new().name("vc-web-request".into()).spawn(move || {
+                            let _slot = ActiveRequest(active_slot);
                             handle_request(stream, port, &token, &enabled, &notifier);
-                        });
+                        }) {
+                            active_on_error.fetch_sub(1, Ordering::AcqRel);
+                            log::warn!("Не удалось обработать запрос веб-панели: {error}");
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(35));
@@ -119,6 +134,14 @@ impl Drop for WebServer {
             let _ = thread.join();
         }
         let _ = fs::remove_file(&self.control_file);
+    }
+}
+
+struct ActiveRequest(Arc<AtomicUsize>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
