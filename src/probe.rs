@@ -249,40 +249,71 @@ mod tests {
     use std::sync::mpsc;
 
     /// Обрабатывает один SOCKS5 CONNECT и отвечает локальным HTTP 204.
-    fn serve_fake_socks(mut c: TcpStream) -> bool {
-        let _ = c.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+    fn serve_fake_socks(mut c: TcpStream) -> Result<(), String> {
+        c.set_read_timeout(Some(Duration::from_secs(15))).map_err(|e| format!("read timeout: {e}"))?;
+        c.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e| format!("write timeout: {e}"))?;
 
         let mut greeting = [0u8; 3];
-        if c.read_exact(&mut greeting).is_err() || greeting != [5, 1, 0] {
-            return false;
+        c.read_exact(&mut greeting).map_err(|e| format!("SOCKS greeting: {e}"))?;
+        if greeting != [5, 1, 0] {
+            return Err(format!("unexpected SOCKS greeting: {greeting:?}"));
         }
-        if c.write_all(&[5, 0]).is_err() {
-            return false;
+        c.write_all(&[5, 0]).map_err(|e| format!("SOCKS greeting response: {e}"))?;
+
+        let mut request = [0u8; 4];
+        c.read_exact(&mut request).map_err(|e| format!("SOCKS CONNECT header: {e}"))?;
+        if request[..3] != [5, 1, 0] {
+            return Err(format!("unexpected SOCKS CONNECT header: {request:?}"));
         }
 
-        let mut request = [0u8; 5];
-        if c.read_exact(&mut request).is_err() {
-            return false;
-        }
-        if request[..4] != [5, 1, 0, 3] {
-            return false;
+        let host = match request[3] {
+            1 => {
+                let mut address = [0u8; 4];
+                c.read_exact(&mut address).map_err(|e| format!("SOCKS IPv4 address: {e}"))?;
+                std::net::Ipv4Addr::from(address).to_string()
+            }
+            3 => {
+                let mut length = [0u8; 1];
+                c.read_exact(&mut length).map_err(|e| format!("SOCKS domain length: {e}"))?;
+                let mut address = vec![0u8; length[0] as usize];
+                c.read_exact(&mut address).map_err(|e| format!("SOCKS domain: {e}"))?;
+                String::from_utf8_lossy(&address).into_owned()
+            }
+            4 => {
+                let mut address = [0u8; 16];
+                c.read_exact(&mut address).map_err(|e| format!("SOCKS IPv6 address: {e}"))?;
+                std::net::Ipv6Addr::from(address).to_string()
+            }
+            atyp => return Err(format!("unexpected SOCKS address type: {atyp}")),
+        };
+        let mut port = [0u8; 2];
+        c.read_exact(&mut port).map_err(|e| format!("SOCKS destination port: {e}"))?;
+        if host != TEST_HOST {
+            return Err(format!("unexpected SOCKS host: {host}"));
         }
 
-        let mut address = vec![0u8; request[4] as usize + 2];
-        if c.read_exact(&mut address).is_err() {
-            return false;
+        c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+            .map_err(|e| format!("SOCKS CONNECT response: {e}"))?;
+
+        let mut http_request = Vec::with_capacity(128);
+        loop {
+            let mut byte = [0u8; 1];
+            c.read_exact(&mut byte).map_err(|e| format!("HTTP request line: {e}"))?;
+            http_request.push(byte[0]);
+            if http_request.ends_with(b"\r\n") {
+                break;
+            }
+            if http_request.len() > 4096 {
+                return Err("HTTP request line is too long".into());
+            }
         }
-        let host_ok = &address[..request[4] as usize] == TEST_HOST.as_bytes();
-        if c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).is_err() {
-            return false;
+        if !http_request.starts_with(b"GET /generate_204 ") {
+            return Err(format!("unexpected HTTP request: {}", String::from_utf8_lossy(&http_request)));
         }
 
-        let mut http_request = [0u8; 17];
-        let request_ok = c.read_exact(&mut http_request).is_ok()
-            && http_request.starts_with(b"GET /generate_204");
-        let response_ok = c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").is_ok();
-        host_ok && request_ok && response_ok
+        c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .map_err(|e| format!("HTTP response: {e}"))?;
+        Ok(())
     }
 
     /// Мини-SOCKS5 сервер для интеграционных тестов с реальным ядром.
@@ -294,7 +325,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = ready_tx.send(());
             if let Some(stream) = listener.incoming().flatten().next() {
-                let _ = request_tx.send(serve_fake_socks(stream));
+                let _ = request_tx.send(serve_fake_socks(stream).is_ok());
             }
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).expect("fake SOCKS server did not start");
@@ -326,8 +357,9 @@ mod tests {
             }
         };
 
-        assert!(serve_fake_socks(stream), "fake SOCKS server received an unexpected request");
+        let server_result = serve_fake_socks(stream);
         let result = client.join().expect("probe client thread panicked");
+        assert!(server_result.is_ok(), "fake SOCKS server failed: {server_result:?}");
         assert!(result.is_ok(), "probe failed: {result:?}");
 
         let closed = free_ports(1).unwrap()[0];
