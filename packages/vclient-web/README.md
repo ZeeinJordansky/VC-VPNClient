@@ -6,10 +6,10 @@ The package talks only to the loopback address `127.0.0.1`. It reads the port an
 
 ## Install
 
-Download `vclient-web-0.4.0.tgz` from the VC 0.4.0 GitHub Release, then install it:
+Download `vclient-web-0.4.1.tgz` from the VC 0.4.1 GitHub Release, then install it:
 
 ```bash
-npm install --global ./vclient-web-0.4.0.tgz
+npm install --global ./vclient-web-0.4.1.tgz
 ```
 
 Node.js 18.18 or newer is required. Start VC on the same computer before using the package.

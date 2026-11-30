@@ -8,10 +8,10 @@
 
 ## Install the release package
 
-Download the `vclient-web-0.4.0.tgz` file from the VC GitHub Release and run:
+Download the `vclient-web-0.4.1.tgz` file from the VC GitHub Release and run:
 
 ```bash
-npm install --global ./vclient-web-0.4.0.tgz
+npm install --global ./vclient-web-0.4.1.tgz
 vclient-web --help
 ```
 
@@ -25,7 +25,7 @@ npm test --prefix packages/vclient-web
 npm pack ./packages/vclient-web --pack-destination ./dist
 ```
 
-The generated package is an npm tarball. It can be installed from disk with `npm install --global ./dist/vclient-web-0.4.0.tgz`.
+The generated package is an npm tarball. It can be installed from disk with `npm install --global ./dist/vclient-web-0.4.1.tgz`.
 
 ## Runtime setup
 

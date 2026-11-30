@@ -200,8 +200,11 @@ impl VcApp {
             }
         }
         let profiles = paths.load_profiles();
+        let custom_window_frame = settings.custom_window_frame;
+        let ui_scale_percent = settings.ui_scale_percent;
         theme::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, settings.theme, settings.accent_color);
+        theme::apply(&cc.egui_ctx, settings.theme, settings.accent_color, settings.custom_accent_color);
+        cc.egui_ctx.set_zoom_factor(f32::from(ui_scale_percent) / 100.0);
         let (tx, rx) = channel();
         let notifier = Notifier { tx, ctx: cc.egui_ctx.clone() };
         let logo = load_logo(&cc.egui_ctx);
@@ -238,7 +241,7 @@ impl VcApp {
             reconnect_pending: false,
             close_requested: false,
             web_server: None,
-            frame_applied: None,
+            frame_applied: Some(custom_window_frame),
             ip: IpState::default(),
             app_update: AppUpdate::Idle,
             auto_subs: HashSet::new(),
@@ -300,7 +303,7 @@ impl VcApp {
     }
 
     pub fn palette(&self) -> theme::Palette {
-        theme::palette(self.settings.theme, self.settings.accent_color)
+        theme::palette(self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color)
     }
 
     pub fn notifier(&self) -> Notifier {
@@ -752,7 +755,8 @@ impl VcApp {
                     self.tun_dns_edit = self.settings.tun_dns.clone();
                     self.profiles = new_paths.load_profiles();
                     self.pings.clear();
-                    super::theme::apply(&self.notifier.ctx, self.settings.theme, self.settings.accent_color);
+                    super::theme::apply(&self.notifier.ctx, self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color);
+                    self.notifier.ctx.set_zoom_factor(f32::from(self.settings.ui_scale_percent) / 100.0);
                 }
                 log::info!("Папка данных изменена: {}", new_paths.data_dir.display());
                 self.paths = new_paths;

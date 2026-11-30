@@ -23,6 +23,76 @@ enum Action {
 }
 
 const SIDEBAR_W: f32 = 212.0;
+const TITLEBAR_HEIGHT: f32 = 40.0;
+const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+
+#[derive(Clone, Copy)]
+enum CaptionButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn caption_outline(painter: &egui::Painter, rect: egui::Rect, stroke: Stroke) {
+    let left = rect.min.x;
+    let top = rect.min.y;
+    let right = rect.max.x;
+    let bottom = rect.max.y;
+    painter.line_segment([egui::pos2(left, top), egui::pos2(right, top)], stroke);
+    painter.line_segment([egui::pos2(right, top), egui::pos2(right, bottom)], stroke);
+    painter.line_segment([egui::pos2(right, bottom), egui::pos2(left, bottom)], stroke);
+    painter.line_segment([egui::pos2(left, bottom), egui::pos2(left, top)], stroke);
+}
+
+fn caption_button(ui: &mut Ui, p: &Palette, kind: CaptionButton, tooltip: &str) -> bool {
+    let response = ui.allocate_response(vec2(CAPTION_BUTTON_WIDTH, TITLEBAR_HEIGHT), Sense::click());
+    let rect = response.rect;
+    let is_close = matches!(kind, CaptionButton::Close);
+    let dark = p.bg.r() < 128;
+    let background = if response.is_pointer_button_down_on() {
+        if is_close { Color32::from_rgb(0xA4, 0x26, 0x1B) }
+        else if dark { Color32::from_rgb(0x4A, 0x4A, 0x4A) }
+        else { Color32::from_rgb(0xD5, 0xD5, 0xD5) }
+    } else if response.hovered() {
+        if is_close { Color32::from_rgb(0xC4, 0x2B, 0x1C) }
+        else if dark { Color32::from_rgb(0x36, 0x36, 0x36) }
+        else { Color32::from_rgb(0xE5, 0xE5, 0xE5) }
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let painter = ui.painter();
+    if background != Color32::TRANSPARENT {
+        painter.rect_filled(rect, egui::CornerRadius::same(0), background);
+    }
+    let ink = if is_close && response.hovered() { Color32::WHITE } else { p.text };
+    let stroke = Stroke::new(1.15, ink);
+    let center = rect.center();
+    match kind {
+        CaptionButton::Minimize => {
+            painter.line_segment([center + vec2(-5.0, 4.0), center + vec2(5.0, 4.0)], stroke);
+        }
+        CaptionButton::Maximize => {
+            caption_outline(painter, egui::Rect::from_center_size(center, vec2(10.0, 9.0)), stroke);
+        }
+        CaptionButton::Restore => {
+            let back = egui::Rect::from_center_size(center + vec2(2.5, -2.5), vec2(9.0, 8.0));
+            let front = egui::Rect::from_center_size(center + vec2(-2.5, 2.0), vec2(9.0, 8.0));
+            caption_outline(painter, back, stroke);
+            painter.rect_filled(front, egui::CornerRadius::same(0), if background == Color32::TRANSPARENT { p.sidebar } else { background });
+            caption_outline(painter, front, stroke);
+        }
+        CaptionButton::Close => {
+            painter.line_segment([center + vec2(-4.5, -4.5), center + vec2(4.5, 4.5)], stroke);
+            painter.line_segment([center + vec2(4.5, -4.5), center + vec2(-4.5, 4.5)], stroke);
+        }
+    }
+
+    let clicked = response.clicked();
+    let _ = response.on_hover_text(tooltip);
+    clicked
+}
 
 impl VcApp {
     pub fn draw(&mut self, ui: &mut Ui) {
@@ -69,19 +139,21 @@ impl VcApp {
 
     fn custom_titlebar(&mut self, root_ui: &mut Ui, p: &Palette) {
         egui::Panel::top("vc-custom-titlebar")
-            .exact_size(40.0)
-            .frame(egui::Frame::new().fill(p.sidebar).stroke(Stroke::new(1.0, p.border)))
+            .exact_size(TITLEBAR_HEIGHT)
+            .frame(egui::Frame::new().fill(p.sidebar).stroke(Stroke::NONE).inner_margin(egui::Margin::same(0)))
             .show(root_ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(10.0);
+                    ui.set_height(TITLEBAR_HEIGHT);
+                    ui.add_space(12.0);
                     if let Some(logo) = &self.logo {
                         ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(22.0, 22.0)));
+                        ui.add_space(8.0);
                     }
                     ui.label(RichText::new("VC — VPNClient").font(strong(13.0)).color(p.text));
 
-                    let drag_width = (ui.available_width() - 128.0).max(0.0);
-                    let (_, rect) = ui.allocate_space(vec2(drag_width, 30.0));
+                    let drag_width = (ui.available_width() - CAPTION_BUTTON_WIDTH * 3.0).max(0.0);
+                    let (_, rect) = ui.allocate_space(vec2(drag_width, TITLEBAR_HEIGHT));
                     let drag = ui.interact(rect, ui.scope_id().with("window-drag"), Sense::click_and_drag());
                     if drag.drag_started() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -92,24 +164,15 @@ impl VcApp {
                     }
 
                     let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
-                    if ui.add_sized([38.0, 30.0], egui::Button::new("—"))
-                        .on_hover_text("Свернуть")
-                        .clicked()
-                    {
+                    if caption_button(ui, p, CaptionButton::Minimize, "Свернуть") {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
-                    if ui.add_sized([38.0, 30.0], egui::Button::new(if maximized { "❐" } else { "□" }))
-                        .on_hover_text(if maximized { "Восстановить" } else { "Развернуть" })
-                        .clicked()
-                    {
+                    let maximize_button = if maximized { CaptionButton::Restore } else { CaptionButton::Maximize };
+                    let maximize_tooltip = if maximized { "Восстановить" } else { "Развернуть" };
+                    if caption_button(ui, p, maximize_button, maximize_tooltip) {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     }
-                    let close = ui.add_sized([42.0, 30.0], egui::Button::new("×")).on_hover_text("Закрыть");
-                    if close.hovered() {
-                        ui.painter().rect_filled(close.rect, 5.0, p.danger_soft);
-                        ui.painter().text(close.rect.center(), Align2::CENTER_CENTER, "×", strong(18.0), p.danger);
-                    }
-                    if close.clicked() {
+                    if caption_button(ui, p, CaptionButton::Close, "Закрыть") {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -1069,7 +1132,7 @@ impl VcApp {
                 let mut t = self.settings.theme;
                 if widgets::segmented(ui, p, &mut t, &[(Theme::Dark, "Тёмная"), (Theme::Light, "Светлая")], true) {
                     self.settings.theme = t;
-                    theme::apply(ui.ctx(), t, self.settings.accent_color);
+                    theme::apply(ui.ctx(), t, self.settings.accent_color, self.settings.custom_accent_color);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1080,6 +1143,7 @@ impl VcApp {
                             vc::model::AccentColor::Blue => "Синий",
                             vc::model::AccentColor::Amber => "Янтарный",
                             vc::model::AccentColor::Coral => "Коралловый",
+                            vc::model::AccentColor::Custom => "Свой цвет",
                         })
                         .show_ui(ui, |ui| {
                             for (value, label) in [
@@ -1087,12 +1151,33 @@ impl VcApp {
                                 (vc::model::AccentColor::Blue, "Синий"),
                                 (vc::model::AccentColor::Amber, "Янтарный"),
                                 (vc::model::AccentColor::Coral, "Коралловый"),
+                                (vc::model::AccentColor::Custom, "Свой цвет"),
                             ] {
                                 if ui.selectable_value(&mut self.settings.accent_color, value, label).changed() {
-                                    theme::apply(ui.ctx(), self.settings.theme, value);
+                                    theme::apply(ui.ctx(), self.settings.theme, value, self.settings.custom_accent_color);
                                 }
                             }
                         });
+                });
+                if self.settings.accent_color == vc::model::AccentColor::Custom {
+                    ui.horizontal(|ui| {
+                        ui.label("Свой цвет");
+                        if ui.color_edit_button_srgb(&mut self.settings.custom_accent_color).changed() {
+                            theme::apply(ui.ctx(), self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color);
+                        }
+                        ui.label(RichText::new(format!(
+                            "#{:02X}{:02X}{:02X}",
+                            self.settings.custom_accent_color[0],
+                            self.settings.custom_accent_color[1],
+                            self.settings.custom_accent_color[2]
+                        )).color(p.muted).monospace());
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Масштаб интерфейса");
+                    if ui.add(egui::Slider::new(&mut self.settings.ui_scale_percent, 85..=125).suffix("%")).changed() {
+                        ui.ctx().set_zoom_factor(f32::from(self.settings.ui_scale_percent) / 100.0);
+                    }
                 });
                 if ui.checkbox(&mut self.settings.custom_window_frame, "Использовать собственную рамку окна").changed() {
                     self.frame_applied = None;

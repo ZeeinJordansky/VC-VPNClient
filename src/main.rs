@@ -30,6 +30,7 @@ fn main() {
     };
 
     let (paths, warning) = Paths::resolve(default_bootstrap_dir());
+    let settings = paths.load_settings();
     if let Err(e) = paths.ensure_dirs() {
         vc::platform::message_box("VC — VPNClient", &format!("Не удалось создать папку данных {}: {e}", paths.data_dir.display()));
     }
@@ -52,7 +53,8 @@ fn main() {
         .with_title("VC — VPNClient")
         .with_app_id("VC-VPNClient")
         .with_inner_size([1000.0, 680.0])
-        .with_min_inner_size([860.0, 580.0]);
+        .with_min_inner_size([860.0, 580.0])
+        .with_decorations(!settings.custom_window_frame);
     if let Some(icon) = gui::app::window_icon() {
         viewport = viewport.with_icon(icon);
     }

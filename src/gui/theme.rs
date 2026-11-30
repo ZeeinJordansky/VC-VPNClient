@@ -57,7 +57,7 @@ pub const LIGHT: Palette = Palette {
     danger_soft: Color32::from_rgb(0xFB, 0xE4, 0xE4),
 };
 
-pub fn palette(theme: Theme, accent: AccentColor) -> Palette {
+pub fn palette(theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) -> Palette {
     let mut palette = match theme {
         Theme::Dark => DARK,
         Theme::Light => LIGHT,
@@ -87,6 +87,16 @@ pub fn palette(theme: Theme, accent: AccentColor) -> Palette {
             Color32::from_rgb(0x3B, 0x25, 0x23),
             Color32::from_rgb(0x23, 0x13, 0x12),
         ),
+        AccentColor::Custom => {
+            let main = Color32::from_rgb(custom_accent[0], custom_accent[1], custom_accent[2]);
+            let strong = Color32::from_rgb(
+                (u16::from(custom_accent[0]) * 82 / 100) as u8,
+                (u16::from(custom_accent[1]) * 82 / 100) as u8,
+                (u16::from(custom_accent[2]) * 82 / 100) as u8,
+            );
+            let soft = Color32::from_rgb(custom_accent[0] / 5, custom_accent[1] / 5, custom_accent[2] / 5);
+            (main, strong, soft, accent_text_color(main))
+        }
     };
     palette.accent = main;
     palette.accent_strong = strong;
@@ -98,14 +108,24 @@ pub fn palette(theme: Theme, accent: AccentColor) -> Palette {
             AccentColor::Blue => Color32::from_rgb(0xE2, 0xEE, 0xF8),
             AccentColor::Amber => Color32::from_rgb(0xF7, 0xED, 0xD8),
             AccentColor::Coral => Color32::from_rgb(0xF8, 0xE8, 0xE5),
+            AccentColor::Custom => Color32::from_rgb(
+                ((u16::from(custom_accent[0]) * 15 + 255 * 85) / 100) as u8,
+                ((u16::from(custom_accent[1]) * 15 + 255 * 85) / 100) as u8,
+                ((u16::from(custom_accent[2]) * 15 + 255 * 85) / 100) as u8,
+            ),
         };
-        palette.on_accent = Color32::WHITE;
+        palette.on_accent = if accent == AccentColor::Custom { accent_text_color(palette.accent) } else { Color32::WHITE };
     }
     palette
 }
 
-pub fn apply(ctx: &egui::Context, theme: Theme, accent: AccentColor) {
-    let p = palette(theme, accent);
+fn accent_text_color(color: Color32) -> Color32 {
+    let luminance = (u32::from(color.r()) * 299 + u32::from(color.g()) * 587 + u32::from(color.b()) * 114) / 1000;
+    if luminance > 150 { Color32::from_rgb(0x15, 0x1C, 0x20) } else { Color32::WHITE }
+}
+
+pub fn apply(ctx: &egui::Context, theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) {
+    let p = palette(theme, accent, custom_accent);
     let mut v = if theme == Theme::Dark { Visuals::dark() } else { Visuals::light() };
     let r = CornerRadius::same(6);
     v.override_text_color = Some(p.text);

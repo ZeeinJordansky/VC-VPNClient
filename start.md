@@ -22,6 +22,8 @@
 
 Режиму «Весь трафик» нужны права администратора. VC предложит перезапуститься с ними кнопкой «Перезапустить от имени администратора».
 
+В «Настройках» → «Внешний вид» можно выбрать тёмную или светлую тему, один из готовых акцентов или собственный RGB-цвет, а также масштаб интерфейса от 85% до 125%. Собственная рамка окна использует элементы управления в стиле Windows.
+
 ## Prerequisites для сборки
 
 - Актуальный Rust stable (нужны edition 2024 и let-chains, то есть Rust 1.88 или новее). Проверено на `rustc 1.100.1`. Установка: <https://rustup.rs>.
@@ -151,10 +153,10 @@ Workflow `.github/workflows/build.yml` на `windows-latest`:
 
 ## TypeScript-пакет vclient-web
 
-В релизе VC 0.4.0 доступен отдельный npm-пакет `vclient-web` — TypeScript SDK и CLI для локального API. Скачайте `vclient-web-0.4.0.tgz` из Assets релиза и установите:
+В релизе VC 0.4.1 доступен отдельный npm-пакет `vclient-web` — TypeScript SDK и CLI для локального API. Скачайте `vclient-web-0.4.1.tgz` из Assets релиза и установите:
 
 ```bash
-npm install --global ./vclient-web-0.4.0.tgz
+npm install --global ./vclient-web-0.4.1.tgz
 vclient-web --help
 ```
 

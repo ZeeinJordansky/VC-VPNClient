@@ -376,6 +376,7 @@ pub enum AccentColor {
     Blue,
     Amber,
     Coral,
+    Custom,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -418,6 +419,10 @@ pub struct Settings {
     pub web_enabled: bool,
     /// Цвет акцентных элементов интерфейса.
     pub accent_color: AccentColor,
+    /// Пользовательский RGB-цвет акцента.
+    pub custom_accent_color: [u8; 3],
+    /// Масштаб интерфейса в процентах.
+    pub ui_scale_percent: u8,
     /// Использовать собственную строку заголовка окна с кнопками управления.
     pub custom_window_frame: bool,
 }
@@ -449,6 +454,8 @@ impl Default for Settings {
             ping_mode_manual: false,
             web_enabled: false,
             accent_color: AccentColor::Mint,
+            custom_accent_color: [0x25, 0xB8, 0x94],
+            ui_scale_percent: 100,
             custom_window_frame: true,
         }
     }
@@ -575,6 +582,7 @@ impl Settings {
         }
         self.ping_timeout_ms = self.ping_timeout_ms.clamp(500, 10_000);
         self.sub_update_hours = self.sub_update_hours.clamp(1, SUB_UPDATE_MAX_HOURS);
+        self.ui_scale_percent = self.ui_scale_percent.clamp(85, 125);
         if !self.ping_mode_manual {
             self.ping_mode = PingMode::Real;
         }
@@ -658,16 +666,18 @@ mod tests {
 
     #[test]
     fn settings_sanitize() {
-        let mut s = Settings { socks_port: 0, http_port: 10808, xray_log_level: "bogus".into(), ping_timeout_ms: 1, tun_dns: "x".into(), ..Default::default() };
+        let mut s = Settings { socks_port: 0, http_port: 10808, xray_log_level: "bogus".into(), ping_timeout_ms: 1, tun_dns: "x".into(), ui_scale_percent: 200, ..Default::default() };
         s.sanitize();
         assert_eq!(s.socks_port, 10808);
         assert_eq!(s.http_port, 10809);
         assert_eq!(s.xray_log_level, "warning");
         assert_eq!(s.ping_timeout_ms, 500);
         assert_eq!(s.tun_dns, "1.1.1.1");
-        let mut s = Settings { sub_update_hours: 0, ..Default::default() };
+        assert_eq!(s.ui_scale_percent, 125);
+        let mut s = Settings { sub_update_hours: 0, ui_scale_percent: 70, ..Default::default() };
         s.sanitize();
         assert_eq!(s.sub_update_hours, 1);
+        assert_eq!(s.ui_scale_percent, 85);
     }
 
     #[test]
@@ -691,6 +701,8 @@ mod tests {
         assert_eq!(s.core, CoreKind::Xray);
         assert!(s.core_fallback);
         assert_eq!(s.sub_update_hours, 12);
+        assert_eq!(s.custom_accent_color, [0x25, 0xB8, 0x94]);
+        assert_eq!(s.ui_scale_percent, 100);
     }
     #[test]
     fn bypass_domains_are_normalized_and_validated() {
