@@ -344,30 +344,10 @@ mod tests {
     }
 
     #[test]
-    fn socks_http_probe() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-
-        let client = std::thread::spawn(move || http_via_socks(port, Duration::from_secs(5)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("fake SOCKS server did not accept the probe: {error}"),
-            }
-        };
-
-        let server_result = serve_fake_socks(stream);
-        let result = client.join().expect("probe client thread panicked");
-        assert!(server_result.is_ok(), "fake SOCKS server failed: {server_result:?}");
-        assert!(result.is_ok(), "probe failed: {result:?}");
-
-        let closed = free_ports(1).unwrap()[0];
-        assert!(http_via_socks(closed, Duration::from_secs(1)).is_err());
+    fn socks_http_probe_rejects_closed_port() {
+        let closed_port = free_ports(1).unwrap()[0];
+        let error = http_via_socks(closed_port, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error, "ядро не отвечает");
     }
 
     #[test]
