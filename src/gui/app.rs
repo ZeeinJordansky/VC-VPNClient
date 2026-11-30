@@ -19,7 +19,7 @@ use vc::connect::Session;
 use vc::core_install::Progress;
 use vc::geoip::IpInfo;
 use vc::cores::Choice;
-use vc::model::{CloseBehavior, CoreKind, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
+use vc::model::{CoreKind, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
 use vc::procs::KillReport;
 use vc::self_update::Release;
 use vc::storage::Paths;

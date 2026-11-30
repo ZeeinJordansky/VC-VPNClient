@@ -121,7 +121,7 @@ impl VcApp {
         } else if self.settings.close_behavior == CloseBehavior::Exit {
             self.tray_controller = None;
         }
-        let close_requested = ui.ctx().input(|input| input.viewport().close_requested.unwrap_or(false));
+        let close_requested = ui.ctx().input(|input| input.viewport().close_requested());
         if close_requested
             && self.settings.close_behavior == CloseBehavior::Tray
             && self.tray_controller.is_some()
@@ -1598,7 +1598,7 @@ impl VcApp {
                         .collect();
                     let omitted = count.saturating_sub(names.len());
                     let mut action = None;
-                    let response = egui::Modal::new(egui::Id::new(("vc-sub-details", id.as_str()))).frame(frame).show(ctx, |ui| {
+                    let response = egui::Modal::new(egui::Id::unique(("vc-sub-details", id.as_str()))).frame(frame).show(ctx, |ui| {
                         ui.set_width(560.0);
                         ui.label(RichText::new(&sub.name).font(strong(19.0)).color(p.text));
                         ui.add_space(8.0);
@@ -1872,7 +1872,7 @@ fn server_row(
     if let Some((code, country_name)) = country
         && let Some(flag) = country_flag(code)
     {
-        painter.text(flag_rect.center(), Align2::CENTER_CENTER, flag, egui::FontId::proportional(17.0), p.text);
+        painter.text(flag_rect.center(), Align2::CENTER_CENTER, flag, egui::FontId::new(17.0, egui::FontFamily::Name("emoji".into())), p.text);
         ui.interact(flag_rect, ui.scope_id().with(("country-flag", &s.id)), Sense::hover())
             .on_hover_text(country_name.as_str());
     }

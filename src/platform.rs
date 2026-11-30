@@ -264,7 +264,7 @@ mod imp {
                     class_name: class_name.as_ptr(),
                 };
                 unsafe {
-                    if RegisterClassW(&class) == 0 {
+                    if RegisterClassW(&class) == 0 && GetLastError() != 1410 {
                         let _ = ready_tx.send(Err("Не удалось зарегистрировать окно системного трея".to_string()));
                         return;
                     }
