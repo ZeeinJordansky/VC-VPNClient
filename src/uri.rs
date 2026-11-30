@@ -6,6 +6,7 @@
 //! а все ошибки возвращаются понятным текстом, а не паникой.
 
 use crate::model::{ProtoOpts, Protocol, Server, Transport, new_id};
+use std::collections::HashMap;
 use base64::Engine;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
@@ -71,6 +72,17 @@ pub fn import_text(text: &str) -> ImportBatch {
     if trimmed.is_empty() {
         return batch;
     }
+    let first_content_line = trimmed.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    if first_content_line.is_some_and(|line| line.eq_ignore_ascii_case("[Interface]")) {
+        match parse_wireguard_config(trimmed) {
+            Ok(servers) => batch.servers = servers,
+            Err(error) => batch.fail(|| error),
+        }
+        return batch;
+    }
+
     let decoded;
     let body = if trimmed.contains("://") {
         trimmed
@@ -120,6 +132,138 @@ pub fn import_text(text: &str) -> ImportBatch {
         }
     }
     batch
+}
+
+/// Разбирает стандартный WireGuard INI-файл и создаёт сервер для каждого peer.
+pub fn parse_wireguard_config(text: &str) -> Result<Vec<Server>, String> {
+    const MAX_CONFIG_BYTES: usize = 256 * 1024;
+    if text.len() > MAX_CONFIG_BYTES {
+        return Err("Файл WireGuard слишком большой".into());
+    }
+
+    let mut interface = HashMap::<String, String>::new();
+    let mut peers = Vec::<HashMap<String, String>>::new();
+    let mut section = 0_u8;
+
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            match line[1..line.len() - 1].trim().to_ascii_lowercase().as_str() {
+                "interface" => section = 1,
+                "peer" => {
+                    peers.push(HashMap::new());
+                    section = 2;
+                }
+                _ => return Err(format!("Строка {}: неизвестная секция WireGuard", index + 1)),
+            }
+            continue;
+        }
+
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("Строка {}: ожидался параметр key = value", index + 1));
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        match section {
+            1 => { interface.insert(key, value); }
+            2 => {
+                if let Some(peer) = peers.last_mut() {
+                    peer.insert(key, value);
+                }
+            }
+            _ => return Err(format!("Строка {}: параметр находится вне секции", index + 1)),
+        }
+    }
+
+    let private_key = interface.get("privatekey")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("В [Interface] не указан PrivateKey")?;
+    let addresses: Vec<String> = interface.get("address").map(String::as_str).unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_cidr)
+        .collect::<Result<_, _>>()?;
+    if addresses.is_empty() {
+        return Err("В [Interface] не указан Address".into());
+    }
+
+    let mtu = interface.get("mtu").map(String::as_str).unwrap_or("").trim();
+    let mtu: u16 = if mtu.is_empty() { 0 } else {
+        mtu.parse().map_err(|_| "Некорректный MTU WireGuard".to_string())?
+    };
+    if mtu != 0 && !(576..=9000).contains(&mtu) {
+        return Err("MTU WireGuard должен быть от 576 до 9000".into());
+    }
+
+    let mut servers = Vec::new();
+    for (index, peer) in peers.iter().enumerate() {
+        let public_key = peer.get("publickey")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| format!("В [Peer] №{} не указан PublicKey", index + 1))?;
+        let endpoint = peer.get("endpoint")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| format!("В [Peer] №{} не указан Endpoint", index + 1))?;
+        let (host, port) = parse_wireguard_endpoint(endpoint)?;
+        let endpoint = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        let name = peer.get("name")
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| endpoint.clone());
+
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("publickey", public_key);
+        query.append_pair("address", &addresses.join(","));
+        if let Some(psk) = peer.get("presharedkey").filter(|value| !value.trim().is_empty()) {
+            query.append_pair("presharedkey", psk);
+        }
+        if mtu > 0 {
+            query.append_pair("mtu", &mtu.to_string());
+        }
+        if let Some(reserved) = peer.get("reserved").filter(|value| !value.trim().is_empty()) {
+            query.append_pair("reserved", reserved);
+        }
+
+        let private_key: String = url::form_urlencoded::byte_serialize(private_key.as_bytes()).collect();
+        let name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let link = format!("wireguard://{private_key}@{endpoint}?{}#{name}", query.finish());
+        servers.push(parse_link(&link)?);
+    }
+
+    if servers.is_empty() {
+        return Err("В файле нет ни одной секции [Peer]".into());
+    }
+    Ok(servers)
+}
+
+fn parse_wireguard_endpoint(endpoint: &str) -> Result<(String, u16), String> {
+    let endpoint = endpoint.trim();
+    let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']').ok_or("Некорректный IPv6 Endpoint WireGuard")?;
+        let port = suffix.strip_prefix(':').ok_or("В Endpoint WireGuard не указан порт")?;
+        (host, port)
+    } else {
+        let (host, port) = endpoint.rsplit_once(':').ok_or("В Endpoint WireGuard не указан порт")?;
+        if host.contains(':') {
+            return Err("IPv6 Endpoint WireGuard должен быть заключён в квадратные скобки".into());
+        }
+        (host, port)
+    };
+    let host = host.trim();
+    if host.is_empty() || host.chars().any(|character| character.is_whitespace() || character == '@' || character == '/') {
+        return Err("Некорректный адрес Endpoint WireGuard".into());
+    }
+    let port: u16 = port.trim().parse().map_err(|_| "Некорректный порт Endpoint WireGuard".to_string())?;
+    if port == 0 {
+        return Err("Порт Endpoint WireGuard не может быть нулевым".into());
+    }
+    Ok((host.to_string(), port))
 }
 
 fn scheme_of(line: &str) -> String {
@@ -905,6 +1049,29 @@ fn parse_ssr(link: &str) -> Result<Server, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imports_wireguard_conf_with_multiple_peers() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let text = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32, fd00::2/128\nMTU = 1380\n\n[Peer]\nPublicKey = {key}\nPresharedKey = {key}\nEndpoint = nl.example.com:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n\n[Peer]\nPublicKey = {key}\nEndpoint = [2001:db8::1]:51821\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let batch = super::import_text(&text);
+        assert_eq!(batch.servers.len(), 2, "{:?}", batch.errors);
+        assert_eq!(batch.servers[0].address, "nl.example.com");
+        assert_eq!(batch.servers[0].port, 51820);
+        assert_eq!(batch.servers[0].opts.local_address, vec!["10.0.0.2/32", "fd00::2/128"]);
+        assert_eq!(batch.servers[0].opts.peer_public_key, key);
+        assert_eq!(batch.servers[0].opts.preshared_key, key);
+        assert_eq!(batch.servers[0].opts.mtu, 1380);
+        assert_eq!(batch.servers[1].address, "2001:db8::1");
+        assert_eq!(batch.servers[1].port, 51821);
+    }
+
+    #[test]
+    fn rejects_wireguard_conf_without_peer_endpoint() {
+        let text = "[Interface]\nPrivateKey = key\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = peer";
+        assert!(super::parse_wireguard_config(text).unwrap_err().contains("Endpoint"));
+    }
     use super::*;
 
     #[test]

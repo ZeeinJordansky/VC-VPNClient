@@ -206,6 +206,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     };
     add("segoe", "segoeui.ttf", FontFamily::Proportional);
+    add("emoji", "seguiemj.ttf", FontFamily::Proportional);
     add("consolas", "consola.ttf", FontFamily::Monospace);
     // Отдельное семейство для заголовков — полужирный Segoe UI, если доступен.
     if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisb.ttf")) {

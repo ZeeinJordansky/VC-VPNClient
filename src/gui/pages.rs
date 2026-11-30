@@ -6,7 +6,7 @@ use super::theme::{self, Palette, strong};
 use super::widgets::{self, Icon, PowerState};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
 use vc::cores::Choice;
-use vc::model::{CoreKind, LOG_LEVELS, PingMode, Theme, VpnMode};
+use vc::model::{CloseBehavior, CoreKind, LOG_LEVELS, PingMode, Theme, VpnMode};
 
 /// Действия, собранные во время отрисовки списков и применяемые после неё
 /// (чтобы не держать заимствование данных во время изменения).
@@ -18,6 +18,7 @@ enum Action {
     AskDeleteServer(String),
     CopyLink(String),
     UpdateSub(String),
+    ViewSubscription(String),
     AskDeleteSub(String),
     CopySubUrl(String),
 }
@@ -105,7 +106,29 @@ impl VcApp {
             self.frame_applied = Some(self.settings.custom_window_frame);
         }
         if self.settings.custom_window_frame {
+            vc::platform::apply_custom_window_border();
             self.custom_titlebar(ui, &p);
+        }
+        if self.settings.close_behavior == CloseBehavior::Tray && self.tray_controller.is_none() {
+            match vc::platform::TrayController::start() {
+                Ok(controller) => self.tray_controller = Some(controller),
+                Err(error) => {
+                    self.toast(format!("Не удалось включить системный трей: {error}"), ToastKind::Error);
+                    self.settings.close_behavior = CloseBehavior::Exit;
+                    self.save_settings_if_changed();
+                }
+            }
+        } else if self.settings.close_behavior == CloseBehavior::Exit {
+            self.tray_controller = None;
+        }
+        let close_requested = ui.ctx().input(|input| input.viewport().close_requested.unwrap_or(false));
+        if close_requested
+            && self.settings.close_behavior == CloseBehavior::Tray
+            && self.tray_controller.is_some()
+            && !vc::platform::tray_exit_requested()
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         egui::Panel::left("vc-sidebar")
@@ -612,8 +635,14 @@ impl VcApp {
             if ui.button("Добавить вручную").clicked() {
                 self.dialog = Dialog::AddServers { text: String::new() };
             }
-            if ui.add_enabled(!self.profiles.servers.is_empty(), egui::Button::new("Пинг всех")).clicked() {
+            if ui.add_enabled(!self.profiles.servers.is_empty() && !self.pinging(), egui::Button::new("Пинг всех")).clicked() {
                 self.ping_all();
+            }
+            if ui.add_enabled(!self.profiles.servers.is_empty() && !self.pinging() && !self.auto_select_pending, egui::Button::new("Автовыбор"))
+                .on_hover_text("Проверить серверы и выбрать ответивший сервер с наименьшей задержкой")
+                .clicked()
+            {
+                self.auto_select_best();
             }
             ui.checkbox(&mut self.sort_by_ping, "Сортировать по пингу");
         });
@@ -674,6 +703,7 @@ impl VcApp {
         ui.label(RichText::new(format!("Показано {} из {}", rows.len(), self.profiles.servers.len())).size(12.0).color(p.muted));
 
         let mut actions = Vec::new();
+        let mut country_lookups = Vec::new();
         let row_h = 58.0;
         let active_id = match &self.conn {
             Conn::Connected(s) => Some(s.server_id.clone()),
@@ -689,9 +719,13 @@ impl VcApp {
                     Some(id) => self.profiles.subscriptions.iter().find(|x| &x.id == id).map(|x| x.name.as_str()).unwrap_or("подписка"),
                     None => "вручную",
                 };
-                server_row(ui, p, s, selected, active, source, self.pings.get(&s.id), row_h, &mut actions);
+                country_lookups.push(s.id.clone());
+                server_row(ui, p, s, selected, active, source, self.pings.get(&s.id), self.server_countries.get(&s.id), row_h, &mut actions);
             }
         });
+        for id in country_lookups {
+            self.request_server_country(&id);
+        }
         self.apply_actions(actions);
     }
 
@@ -719,6 +753,7 @@ impl VcApp {
                     }
                 }
                 Action::UpdateSub(id) => self.update_subscription(&id),
+                Action::ViewSubscription(id) => self.dialog = Dialog::SubscriptionDetails(id),
                 Action::AskDeleteSub(id) => self.dialog = Dialog::ConfirmDeleteSubscription(id),
                 Action::CopySubUrl(id) => {
                     if let Some(url) = self.profiles.subscriptions.iter().find(|s| s.id == id).map(|s| s.url.clone()) {
@@ -734,6 +769,8 @@ impl VcApp {
     fn page_subscriptions(&mut self, ui: &mut Ui, p: &Palette) {
         widgets::page_header(ui, p, "Подписки", "Адрес подписки от провайдера. Серверы из неё обновляются по кнопке.");
         let mut submit = false;
+        let mut import_file = false;
+        let mut open_qr = false;
         widgets::card(ui, p, |ui| {
             widgets::section_label(ui, p, "Новая подписка");
             ui.add_space(2.0);
@@ -753,10 +790,31 @@ impl VcApp {
                     submit = true;
                 }
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if widgets::small_button(ui, "Загрузить файл")
+                    .on_hover_text("Импортировать WireGuard .conf или текстовый список ссылок")
+                    .clicked()
+                {
+                    import_file = true;
+                }
+                if widgets::small_button(ui, "QR-код")
+                    .on_hover_text("Открыть сканер QR-кодов: камера или изображение")
+                    .clicked()
+                {
+                    open_qr = true;
+                }
+            });
             if let Some(e) = &self.new_sub_error {
                 ui.label(RichText::new(e).color(p.danger).size(12.5));
             }
         });
+        if import_file {
+            self.import_subscription_file();
+        }
+        if open_qr {
+            self.open_qr_import();
+        }
         if submit {
             let (name, url) = (std::mem::take(&mut self.new_sub_name), self.new_sub_url.trim().to_string());
             match self.add_subscription(name.clone(), url) {
@@ -830,6 +888,9 @@ impl VcApp {
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if widgets::small_button(ui, "Подробнее").clicked() {
+                                actions.push(Action::ViewSubscription(sub.id.clone()));
+                            }
                             if widgets::small_button(ui, "Удалить").clicked() {
                                 actions.push(Action::AskDeleteSub(sub.id.clone()));
                             }
@@ -893,6 +954,23 @@ impl VcApp {
     fn page_settings(&mut self, ui: &mut Ui, p: &Palette) {
         widgets::page_header(ui, p, "Настройки", "");
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            widgets::section_label(ui, p, "Поведение при закрытии");
+            widgets::card(ui, p, |ui| {
+                ui.label(RichText::new("Что делать при нажатии на крестик окна?").color(p.text));
+                let mut behavior = self.settings.close_behavior;
+                if widgets::segmented(
+                    ui,
+                    p,
+                    &mut behavior,
+                    &[(CloseBehavior::Exit, "Полностью закрывать"), (CloseBehavior::Tray, "Сворачивать в трей")],
+                    true,
+                ) {
+                    self.settings.close_behavior = behavior;
+                }
+                ui.label(RichText::new("При сворачивании в трей VPN продолжает работать в фоне. Выход доступен из меню значка VC возле часов.").size(12.0).color(p.muted));
+            });
+            ui.add_space(12.0);
+
             widgets::section_label(ui, p, "Хранение данных");
             widgets::card(ui, p, |ui| {
                 ui.label(RichText::new("Здесь хранятся настройки, серверы, подписки, журналы ошибок и ядра.").color(p.muted));
@@ -1509,6 +1587,114 @@ impl VcApp {
                     None => {}
                 }
             }
+            Dialog::SubscriptionDetails(id) => {
+                let sub = self.profiles.subscriptions.iter().find(|item| &item.id == id).cloned();
+                if let Some(sub) = sub {
+                    let count = self.profiles.servers.iter().filter(|server| server.subscription_id.as_deref() == Some(sub.id.as_str())).count();
+                    let names: Vec<String> = self.profiles.servers.iter()
+                        .filter(|server| server.subscription_id.as_deref() == Some(sub.id.as_str()))
+                        .take(20)
+                        .map(|server| server.name.clone())
+                        .collect();
+                    let omitted = count.saturating_sub(names.len());
+                    let mut action = None;
+                    let response = egui::Modal::new(egui::Id::new(("vc-sub-details", id.as_str()))).frame(frame).show(ctx, |ui| {
+                        ui.set_width(560.0);
+                        ui.label(RichText::new(&sub.name).font(strong(19.0)).color(p.text));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Адрес подписки").color(p.muted).size(12.0));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(RichText::new(widgets::mask_url(&sub.url)).monospace().color(p.text)).truncate());
+                            if widgets::small_button(ui, "Копировать").clicked() {
+                                action = Some(true);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Описание").color(p.muted).size(12.0));
+                        match sub.description.as_deref().filter(|value| !value.trim().is_empty()) {
+                            Some(description) => { ui.add(egui::Label::new(RichText::new(description).color(p.text)).wrap()); }
+                            None => { ui.label(RichText::new("Провайдер не добавил описание подписки.").color(p.muted)); }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Общая информация").font(strong(14.0)).color(p.text));
+                        ui.label(format!("Серверов: {count}"));
+                        match sub.updated_at {
+                            Some(timestamp) => ui.label(format!("Последнее успешное обновление: {} · {}", widgets::date_from_unix(timestamp), widgets::ago(timestamp))),
+                            None => ui.label("Подписка ещё не обновлялась"),
+                        };
+                        if let Some(timestamp) = sub.attempted_at {
+                            ui.label(format!("Последняя попытка: {} · {}", widgets::date_from_unix(timestamp), widgets::ago(timestamp)));
+                        }
+                        if let Some(error) = &sub.last_error {
+                            ui.add(egui::Label::new(RichText::new(format!("Ошибка обновления: {error}")).color(p.danger)).wrap());
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Использование трафика").font(strong(14.0)).color(p.text));
+                        if let Some(info) = &sub.user_info {
+                            if let Some(upload) = info.upload {
+                                ui.label(format!("Отправлено: {}", widgets::human_bytes(upload)));
+                            }
+                            if let Some(download) = info.download {
+                                ui.label(format!("Получено: {}", widgets::human_bytes(download)));
+                            }
+                            let used = info.upload.unwrap_or(0).saturating_add(info.download.unwrap_or(0));
+                            if let Some(total) = info.total.filter(|value| *value > 0) {
+                                let fraction = (used as f64 / total as f64).clamp(0.0, 1.0) as f32;
+                                ui.add(egui::ProgressBar::new(fraction).desired_width(f32::INFINITY).text(
+                                    format!("{:.0}% · {} / {}", fraction * 100.0, widgets::human_bytes(used), widgets::human_bytes(total))
+                                ));
+                            } else if info.upload.is_some() || info.download.is_some() {
+                                ui.label(format!("Использовано: {}", widgets::human_bytes(used)));
+                                ui.label("Общий лимит не передан провайдером.");
+                            } else {
+                                ui.label(RichText::new("Данные о расходе трафика не переданы.").color(p.muted));
+                            }
+                            if let Some(expire) = info.expire.filter(|value| *value > 0) {
+                                let state = if expire <= vc::model::unix_now() { "срок действия истёк" } else { "действует" };
+                                ui.label(format!("Срок действия: {} · {state}", widgets::date_from_unix(expire)));
+                            } else {
+                                ui.label("Срок действия не указан провайдером.");
+                            }
+                        } else {
+                            ui.label(RichText::new("Провайдер не передал данные о трафике и сроке действия.").color(p.muted));
+                        }
+
+                        if !sub.parse_errors.is_empty() {
+                            ui.add_space(8.0);
+                            ui.collapsing(format!("Пропущенные записи · {}", sub.parse_errors.len()), |ui| {
+                                for error in &sub.parse_errors {
+                                    ui.add(egui::Label::new(RichText::new(error).color(p.muted).size(12.0)).wrap());
+                                }
+                            });
+                        }
+                        ui.collapsing(format!("Серверы подписки · {count}"), |ui| {
+                            if names.is_empty() {
+                                ui.label(RichText::new("Серверов пока нет.").color(p.muted));
+                            } else {
+                                for name in &names { ui.label(name); }
+                                if omitted > 0 { ui.label(RichText::new(format!("И ещё {omitted}…")).color(p.muted)); }
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::primary_button(ui, p, "Готово").clicked() {
+                                action = Some(false);
+                            }
+                        });
+                    });
+                    match action {
+                        Some(true) => self.copy_to_clipboard(&sub.url, "Адрес подписки"),
+                        Some(false) => keep = false,
+                        None if response.should_close() => keep = false,
+                        None => {}
+                    }
+                } else {
+                    keep = false;
+                }
+            }
             Dialog::ConfirmDeleteServer(id) => {
                 let name = self.profiles.server(id).map(|s| s.name.clone());
                 match name {
@@ -1640,8 +1826,9 @@ fn ping_label(ui: &mut Ui, p: &Palette, state: Option<&PingState>) {
         Some(PingState::Pending) => {
             ui.add(egui::Spinner::new().size(14.0).color(p.muted));
         }
-        Some(PingState::Err(e)) => {
-            ui.label(RichText::new("нет ответа").color(p.danger).size(12.5)).on_hover_text(e.as_str());
+        Some(PingState::Err(_)) => {
+            ui.label(RichText::new("н/о").color(p.danger).size(12.5).monospace())
+                .on_hover_text("Нет ответа от сервера.");
         }
         None => {
             ui.label(RichText::new("— мс").color(p.muted).monospace());
@@ -1650,7 +1837,18 @@ fn ping_label(ui: &mut Ui, p: &Palette, state: Option<&PingState>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn server_row(ui: &mut Ui, p: &Palette, s: &vc::model::Server, selected: bool, active: bool, source: &str, ping: Option<&PingState>, h: f32, actions: &mut Vec<Action>) {
+fn server_row(
+    ui: &mut Ui,
+    p: &Palette,
+    s: &vc::model::Server,
+    selected: bool,
+    active: bool,
+    source: &str,
+    ping: Option<&PingState>,
+    country: Option<&(String, String)>,
+    h: f32,
+    actions: &mut Vec<Action>,
+) {
     let width = ui.available_width();
     let (row, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let buttons_w = 390.0_f32.min(width * 0.6);
@@ -1670,8 +1868,16 @@ fn server_row(ui: &mut Ui, p: &Palette, s: &vc::model::Server, selected: bool, a
     } else {
         painter.circle_stroke(egui::pos2(cx, main.center().y), 5.0, Stroke::new(1.5, p.border));
     }
-    let text_x = main.left() + 36.0;
-    let max_w = (main.width() - 44.0).max(40.0);
+    let flag_rect = egui::Rect::from_min_size(egui::pos2(main.left() + 31.0, main.top() + 8.0), vec2(22.0, 22.0));
+    if let Some((code, country_name)) = country
+        && let Some(flag) = country_flag(code)
+    {
+        painter.text(flag_rect.center(), Align2::CENTER_CENTER, flag, egui::FontId::proportional(17.0), p.text);
+        ui.interact(flag_rect, ui.scope_id().with(("country-flag", &s.id)), Sense::hover())
+            .on_hover_text(country_name.as_str());
+    }
+    let text_x = main.left() + 60.0;
+    let max_w = (main.width() - 68.0).max(40.0);
     let name_w = if active { max_w - 80.0 } else { max_w };
     let name_galley = truncate(ui, &s.name, strong(14.5), p.text, name_w.max(40.0));
     painter.galley(egui::pos2(text_x, main.top() + 10.0), name_galley, p.text);
@@ -1717,6 +1923,18 @@ fn server_row(ui: &mut Ui, p: &Palette, s: &vc::model::Server, selected: bool, a
             ping_label(ui, p, ping);
         });
     });
+}
+
+fn country_flag(code: &str) -> Option<String> {
+    let bytes = code.as_bytes();
+    if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let mut flag = String::new();
+    for byte in bytes {
+        flag.push(char::from_u32(0x1F1E6 + u32::from(*byte - b'A'))?);
+    }
+    Some(flag)
 }
 
 /// Обрезает текст с многоточием, чтобы он поместился в одну строку.

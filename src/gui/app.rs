@@ -19,7 +19,7 @@ use vc::connect::Session;
 use vc::core_install::Progress;
 use vc::geoip::IpInfo;
 use vc::cores::Choice;
-use vc::model::{CoreKind, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
+use vc::model::{CloseBehavior, CoreKind, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
 use vc::procs::KillReport;
 use vc::self_update::Release;
 use vc::storage::Paths;
@@ -43,6 +43,7 @@ pub enum PingState {
 
 pub enum Event {
     Ping(String, Result<u32, String>),
+    ServerCountry(String, Result<(String, String), String>),
     Connected(Result<Session, String>),
     Subscription(String, Result<FetchResult, String>),
     CoreInstalled(CoreKind, Result<String, String>),
@@ -120,6 +121,7 @@ pub enum Dialog {
     EditServer { id: String, name: String, link: String, error: Option<String> },
     ConfirmDeleteServer(String),
     ConfirmDeleteSubscription(String),
+    SubscriptionDetails(String),
     ConfirmKillAllCores,
 }
 
@@ -164,6 +166,10 @@ pub struct VcApp {
     next_traffic_sample: Instant,
     pub source_filter: Option<Option<String>>,
     pub sort_by_ping: bool,
+    pub server_countries: HashMap<String, (String, String)>,
+    pub auto_select_pending: bool,
+    server_country_requested: HashSet<String>,
+    pub tray_controller: Option<vc::platform::TrayController>,
     /// Xray, sing-box, mihomo — в порядке `CoreKind::ALL`.
     pub cores: [CoreInfo; 3],
     /// Ядро, которого не хватило для подключения, — баннер с кнопкой загрузки.
@@ -230,6 +236,10 @@ impl VcApp {
             next_traffic_sample: Instant::now() + Duration::from_secs(1),
             source_filter: None,
             sort_by_ping: false,
+            server_countries: HashMap::new(),
+            auto_select_pending: false,
+            server_country_requested: HashSet::new(),
+            tray_controller: None,
             cores: Default::default(),
             need_core: None,
             log_kind: LogKind::App,
@@ -443,6 +453,50 @@ impl VcApp {
         arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()
     }
 
+    /// Импортирует локальный файл со ссылками или WireGuard .conf.
+    pub fn import_subscription_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Конфигурации и списки серверов", &["conf", "wg", "txt", "list"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let size = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) => {
+                self.toast(format!("Не удалось открыть файл: {error}"), ToastKind::Error);
+                return;
+            }
+        };
+        if size > 4 * 1024 * 1024 {
+            self.toast("Файл слишком большой (максимум 4 МБ)", ToastKind::Error);
+            return;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(_) => {
+                self.toast("Файл должен содержать текст в UTF-8", ToastKind::Error);
+                return;
+            }
+        };
+        self.import_text(content.trim_start_matches('\u{feff}'));
+    }
+
+    /// Открывает встроенный QR-сканер локальной веб-панели (камера или файл изображения).
+    pub fn open_qr_import(&mut self) {
+        let Some(url) = self.web_server.as_ref().map(|server| {
+            server.set_enabled(true);
+            server.url()
+        }) else {
+            self.toast("Веб-панель недоступна", ToastKind::Error);
+            return;
+        };
+        self.settings.web_enabled = true;
+        self.save_settings_if_changed();
+        vc::platform::open_local_url(&url);
+    }
+
     pub fn copy_to_clipboard(&mut self, text: &str, what: &str) {
         match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
             Ok(()) => self.toast(format!("{what} скопирован(а) в буфер обмена"), ToastKind::Success),
@@ -509,6 +563,8 @@ impl VcApp {
             updated.name = name.chars().take(120).collect();
         }
         self.profiles.servers[idx] = updated;
+        self.server_countries.remove(id);
+        self.server_country_requested.remove(id);
         self.save_profiles();
         if self.profiles.selected.as_deref() == Some(id) {
             self.reconnect_if_connected();
@@ -523,6 +579,8 @@ impl VcApp {
         }
         self.profiles.remove_server(id);
         self.pings.remove(id);
+        self.server_countries.remove(id);
+        self.server_country_requested.remove(id);
         self.save_profiles();
     }
 
@@ -605,6 +663,8 @@ impl VcApp {
     fn prune_pings(&mut self) {
         let profiles = &self.profiles;
         self.pings.retain(|id, _| profiles.server(id).is_some());
+        self.server_countries.retain(|id, _| profiles.server(id).is_some());
+        self.server_country_requested.retain(|id| profiles.server(id).is_some());
     }
 
     pub fn ping_servers(&mut self, ids: Vec<String>) {
@@ -639,6 +699,62 @@ impl VcApp {
     pub fn ping_all(&mut self) {
         let ids = self.profiles.servers.iter().map(|s| s.id.clone()).collect();
         self.ping_servers(ids);
+    }
+
+    /// Проверяет все серверы и выбирает ответивший с наименьшей задержкой.
+    pub fn auto_select_best(&mut self) {
+        if self.profiles.servers.is_empty() {
+            self.toast("Сначала добавьте серверы", ToastKind::Info);
+            return;
+        }
+        if self.pinging() || self.is_busy() {
+            self.toast("Дождитесь окончания текущей проверки или подключения", ToastKind::Info);
+            return;
+        }
+        if self.cores.iter().any(|core| core.progress.is_some()) {
+            self.toast("Дождитесь окончания загрузки ядра", ToastKind::Info);
+            return;
+        }
+        self.auto_select_pending = true;
+        let ids = self.profiles.servers.iter().map(|server| server.id.clone()).collect();
+        self.ping_servers(ids);
+        if !self.pinging() {
+            self.finish_auto_select();
+        }
+    }
+
+    fn finish_auto_select(&mut self) {
+        self.auto_select_pending = false;
+        let best = self.profiles.servers.iter()
+            .filter_map(|server| match self.pings.get(&server.id) {
+                Some(PingState::Ok(ms)) => Some((server.id.clone(), server.name.clone(), *ms)),
+                _ => None,
+            })
+            .min_by_key(|(_, _, ms)| *ms);
+
+        match best {
+            Some((id, name, ms)) => {
+                self.select_server(&id);
+                self.toast(format!("Выбран сервер «{name}» — {ms} мс"), ToastKind::Success);
+            }
+            None => self.toast("Ни один сервер не ответил. Выбор не изменён.", ToastKind::Error),
+        }
+    }
+
+    pub fn request_server_country(&mut self, id: &str) {
+        if self.server_country_requested.contains(id) || self.server_countries.contains_key(id) {
+            return;
+        }
+        let Some(address) = self.profiles.server(id).map(|server| server.address.clone()) else {
+            return;
+        };
+        self.server_country_requested.insert(id.to_string());
+        let id = id.to_string();
+        let notifier = self.notifier();
+        spawn("vc-country", move || {
+            let result = vc::geoip::lookup_server(&address);
+            notifier.send(Event::ServerCountry(id, result));
+        });
     }
 
     // ---------- Ядро ----------
@@ -816,6 +932,14 @@ impl VcApp {
                         Err(e) => PingState::Err(e),
                     };
                     self.pings.insert(id, state);
+                }
+                Event::ServerCountry(id, result) => {
+                    if self.profiles.server(&id).is_some() {
+                        match result {
+                            Ok(country) => { self.server_countries.insert(id, country); }
+                            Err(error) => log::debug!("Не удалось определить страну VPN-сервера: {error}"),
+                        }
+                    }
                 }
                 Event::Connected(result) => {
                     let cancel = matches!(&self.conn, Conn::Connecting { cancel } if cancel.load(Ordering::SeqCst));
@@ -1094,6 +1218,10 @@ impl VcApp {
                 }
             }
         }
+        if self.auto_select_pending && !self.pinging() {
+            self.finish_auto_select();
+        }
+
     }
 
     fn web_state_json(&self) -> String {

@@ -1,6 +1,6 @@
 {
   "name": "vclient-web",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "TypeScript client and CLI for the VC VPNClient local web API",
   "license": "MIT",
   "main": "./dist/index.js",

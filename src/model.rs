@@ -379,6 +379,14 @@ pub enum AccentColor {
     Custom,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    Exit,
+    Tray,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -425,6 +433,8 @@ pub struct Settings {
     pub ui_scale_percent: u8,
     /// Использовать собственную строку заголовка окна с кнопками управления.
     pub custom_window_frame: bool,
+    /// Действие при нажатии на кнопку закрытия окна.
+    pub close_behavior: CloseBehavior,
 }
 
 impl Default for Settings {
@@ -457,6 +467,7 @@ impl Default for Settings {
             custom_accent_color: [0x25, 0xB8, 0x94],
             ui_scale_percent: 100,
             custom_window_frame: true,
+            close_behavior: CloseBehavior::Exit,
         }
     }
 }
@@ -703,7 +714,17 @@ mod tests {
         assert_eq!(s.sub_update_hours, 12);
         assert_eq!(s.custom_accent_color, [0x25, 0xB8, 0x94]);
         assert_eq!(s.ui_scale_percent, 100);
+        assert_eq!(s.close_behavior, CloseBehavior::Exit);
     }
+
+    #[test]
+    fn close_behavior_is_persisted() {
+        let settings = Settings { close_behavior: CloseBehavior::Tray, ..Default::default() };
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.close_behavior, CloseBehavior::Tray);
+    }
+
     #[test]
     fn bypass_domains_are_normalized_and_validated() {
         assert_eq!(

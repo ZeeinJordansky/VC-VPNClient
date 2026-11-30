@@ -1,6 +1,6 @@
 [package]
 name = "vc"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "VC - VPNClient: VPN-клиент для Windows на базе Xray-core"
 license = "MIT"

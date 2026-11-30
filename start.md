@@ -153,10 +153,10 @@ Workflow `.github/workflows/build.yml` на `windows-latest`:
 
 ## TypeScript-пакет vclient-web
 
-В релизе VC 0.4.1 доступен отдельный npm-пакет `vclient-web` — TypeScript SDK и CLI для локального API. Скачайте `vclient-web-0.4.1.tgz` из Assets релиза и установите:
+В релизе VC 0.4.2 доступен отдельный npm-пакет `vclient-web` — TypeScript SDK и CLI для локального API. Скачайте `vclient-web-0.4.2.tgz` из Assets релиза и установите:
 
 ```bash
-npm install --global ./vclient-web-0.4.1.tgz
+npm install --global ./vclient-web-0.4.2.tgz
 vclient-web --help
 ```
 

@@ -4,7 +4,7 @@
 //! запрос — адрес провайдера пользователя. Используются публичные сервисы без
 //! ключей; при отказе одного пробуется следующий. Только https.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +73,86 @@ pub fn lookup(via_proxy: Option<&str>) -> Result<IpInfo, String> {
     Err(format!("Не удалось определить IP ({last_err})"))
 }
 
+/// Определяет страну VPN-сервера по его IP или доменному имени.
+pub fn lookup_server(address: &str) -> Result<(String, String), String> {
+    let address = address.trim();
+    if address.is_empty() {
+        return Err("пустой адрес сервера".into());
+    }
+    let ip = match address.parse::<IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            (address, 0).to_socket_addrs()
+                .map_err(|_| "не удалось определить IP сервера".to_string())?
+                .map(|socket| socket.ip())
+                .find(|ip| is_public_ip(*ip))
+                .ok_or_else(|| "публичный IP сервера не найден".to_string())?
+        }
+    };
+    if !is_public_ip(ip) {
+        return Err("адрес сервера не является публичным IP".into());
+    }
+
+    let agent = crate::net::agent(Duration::from_secs(8), None)?;
+    let urls = [
+        ("ipwho.is", format!("https://ipwho.is/{ip}?lang=ru"), Format::IpWhoIs),
+        ("ip.sb", format!("https://api.ip.sb/geoip/{ip}"), Format::IpSb),
+        ("ipinfo.io", format!("https://ipinfo.io/{ip}/json"), Format::IpInfo),
+    ];
+    let mut last_error = "сервисы геолокации не ответили".to_string();
+
+    for (provider, url, format) in urls {
+        let body = agent.get(&url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|error| crate::net::describe_error(&error))
+            .and_then(|mut response| response.body_mut().with_config().limit(MAX_BODY).read_to_string()
+                .map_err(|error| crate::net::describe_error(&error)));
+
+        match body.and_then(|body| parse(&body, format, provider)) {
+            Ok(info) => {
+                let code = info.country_code.trim().to_ascii_uppercase();
+                if code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_uppercase()) && !info.country.trim().is_empty() {
+                    return Ok((code, info.country));
+                }
+                last_error = format!("{provider}: страна не указана");
+            }
+            Err(error) => {
+                log::debug!("Геолокация сервера через {provider}: {error}");
+                last_error = format!("{provider}: {error}");
+            }
+        }
+    }
+    Err(last_error)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && a != 0
+                && !(a == 100 && (64..=127).contains(&b))
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 192 && b == 0 && c == 2)
+                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                && !(a == 203 && b == 0 && c == 113)
+                && a < 240
+        }
+        IpAddr::V6(ip) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unique_local()
+                && !ip.is_unicast_link_local()
+        }
+    }
+}
+
 fn text(v: &serde_json::Value, key: &str) -> String {
     let s: String = v.get(key).and_then(|x| x.as_str()).unwrap_or_default().chars().filter(|c| !c.is_control()).take(80).collect();
     s.trim().to_string()
@@ -134,6 +214,16 @@ fn parse(body: &str, format: Format, provider: &'static str) -> Result<IpInfo, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_geolocation_rejects_non_public_addresses() {
+        for address in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "100.64.0.1", "::1", "fc00::1"] {
+            assert!(!is_public_ip(address.parse().unwrap()), "{address}");
+        }
+        for address in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(is_public_ip(address.parse().unwrap()), "{address}");
+        }
+    }
 
     #[test]
     fn parses_ipwhois() {
