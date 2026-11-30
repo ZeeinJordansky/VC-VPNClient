@@ -125,6 +125,7 @@ impl VcApp {
         if close_requested
             && self.settings.close_behavior == CloseBehavior::Tray
             && self.tray_controller.is_some()
+            && !self.close_requested
             && !vc::platform::tray_exit_requested()
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
