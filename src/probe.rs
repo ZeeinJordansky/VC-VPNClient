@@ -298,16 +298,16 @@ mod tests {
         c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
             .map_err(|e| format!("SOCKS CONNECT response: {e}"))?;
 
-        let mut http_request = Vec::with_capacity(128);
+        let mut http_request = Vec::with_capacity(256);
         loop {
             let mut byte = [0u8; 1];
-            c.read_exact(&mut byte).map_err(|e| format!("HTTP request line: {e}"))?;
+            c.read_exact(&mut byte).map_err(|e| format!("HTTP request headers: {e}"))?;
             http_request.push(byte[0]);
-            if http_request.ends_with(b"\r\n") {
+            if http_request.ends_with(b"\r\n\r\n") {
                 break;
             }
             if http_request.len() > 4096 {
-                return Err("HTTP request line is too long".into());
+                return Err("HTTP request headers are too large".into());
             }
         }
         if !http_request.starts_with(b"GET /generate_204 ") {
@@ -316,6 +316,7 @@ mod tests {
 
         c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
             .map_err(|e| format!("HTTP response: {e}"))?;
+        c.flush().map_err(|e| format!("flush HTTP response: {e}"))?;
         Ok(())
     }
 
