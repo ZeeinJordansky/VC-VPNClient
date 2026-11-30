@@ -250,6 +250,9 @@ mod tests {
 
     /// Обрабатывает один SOCKS5 CONNECT и отвечает локальным HTTP 204.
     fn serve_fake_socks(mut c: TcpStream) -> Result<(), String> {
+        // На Windows accepted socket наследует non-blocking режим listener.
+        // Переключаем его в blocking до SOCKS5 handshake.
+        c.set_nonblocking(false).map_err(|e| format!("blocking socket mode: {e}"))?;
         c.set_read_timeout(Some(Duration::from_secs(15))).map_err(|e| format!("read timeout: {e}"))?;
         c.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e| format!("write timeout: {e}"))?;
 
