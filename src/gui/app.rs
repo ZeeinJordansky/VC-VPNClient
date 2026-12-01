@@ -1012,7 +1012,7 @@ impl VcApp {
                                 for note in std::mem::take(&mut s.notes) {
                                     self.toast(note, ToastKind::Info);
                                 }
-                                self.conn = Conn::Connected(Box::new(s));
+                                self.conn = Conn::Connected(s);
                                 if let Err(error) = self.traffic.start() {
                                     log::debug!("Счётчики сетевых адаптеров недоступны: {error}");
                                 }
