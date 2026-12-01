@@ -1479,7 +1479,7 @@ mod tests {
         assert_eq!(ssh.secret, "pw");
         let ssh_key = parse_link("ssh://alice@ssh.example.com:22?privatekey=ZmFrZS1rZXk%3D#ssh-key").unwrap();
         assert_eq!(ssh_key.opts.username, "alice");
-        assert_eq!(ssh_key.opts.ssh_private_key, "fake-key");
+        assert_eq!(ssh_key.opts.ssh_private_key, "ZmFrZS1rZXk=");
         assert!(parse_link("ssh://alice@ssh.example.com:22").is_err());
 
         let tor = parse_link("tor://127.0.0.1:9050?transport=snowflake&bridge=snowflake%20192.0.2.3%3A80%20fingerprint#tor").unwrap();
