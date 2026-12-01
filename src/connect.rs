@@ -8,12 +8,17 @@ use crate::xray_config::{self, BuildOptions};
 use std::net::{IpAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 const CANCELLED: &str = "Подключение отменено";
 
 pub struct Session {
-    process: CoreProcess,
+    process: Option<CoreProcess>,
+    awg: Option<crate::amneziawg::AwgProcess>,
     pub core: CoreKind,
+    pub engine_label: String,
+    pub external_engine: bool,
+    started_at: Instant,
     pub mode: VpnMode,
     pub server_id: String,
     pub server_name: String,
@@ -51,6 +56,47 @@ fn resolve_server(server: &Server) -> Result<Option<IpAddr>, String> {
 /// включается, а запущенное ядро сразу останавливается.
 pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &AtomicBool) -> Result<Session, String> {
     paths.ensure_dirs().map_err(|e| format!("Папка данных недоступна: {e}"))?;
+    if server.protocol == crate::model::Protocol::AmneziaWg {
+        if settings.mode != VpnMode::Tun {
+            return Err("AmneziaWG работает в режиме «Весь трафик» (TUN). Переключите режим в настройках.".into());
+        }
+        if !cfg!(windows) {
+            return Err("AmneziaWG доступен только в Windows 10/11 x64.".into());
+        }
+        if !crate::platform::is_elevated() {
+            return Err("Для запуска AmneziaWG нужны права администратора.".into());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        let awg = crate::amneziawg::AwgProcess::start(&server, cancel)?;
+        let mut session = Session {
+            process: None,
+            awg: Some(awg),
+            core: CoreKind::Mihomo,
+            engine_label: "AmneziaWG".into(),
+            external_engine: true,
+            started_at: Instant::now(),
+            mode: VpnMode::Tun,
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            subscription_id: server.subscription_id.clone(),
+            socks_port: settings.socks_port,
+            http_port: settings.http_port,
+            proxy_applied: false,
+            notes: vec!["AmneziaWG использует отдельный системный туннель Wintun.".into()],
+            log_path: paths.core_log(),
+            backup_path: paths.proxy_backup_file(),
+            config_path: PathBuf::new(),
+            closed: false,
+        };
+        if cancel.load(Ordering::Acquire) {
+            session.shutdown();
+            return Err(CANCELLED.into());
+        }
+        log::info!("Подключено: сервер «{}», режим TUN, движок AmneziaWG", session.server_name);
+        return Ok(session);
+    }
     let (core, partial) = match crate::cores::choose_installed(&server, &settings, &paths.core_dir()) {
         Choice::Use { core, note } => (core, note),
         Choice::Need(kind) => return Err(need_core_message(kind)),
@@ -124,8 +170,12 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
         notes.push(format!("{} не поддерживает этот сервер — подключено через {}.", settings.core.label(), core.label()));
     }
     let mut session = Session {
-        process,
+        process: Some(process),
+        awg: None,
         core,
+        engine_label: core.label().to_string(),
+        external_engine: false,
+        started_at: Instant::now(),
         mode: settings.mode,
         server_id: server.id.clone(),
         server_name: server.name.clone(),
@@ -160,6 +210,7 @@ pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &Atomic
 
 /// Удаляет остатки конфигураций после сбоя: в них ключи серверов.
 pub fn remove_runtime_leftovers(runtime_dir: &std::path::Path) {
+    crate::amneziawg::cleanup_stale();
     let Ok(dir) = std::fs::read_dir(runtime_dir) else { return };
     for e in dir.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -176,26 +227,34 @@ pub fn need_core_message(kind: CoreKind) -> String {
 
 impl Session {
     pub fn pid(&self) -> u32 {
-        self.process.pid()
+        self.process.as_ref().map(CoreProcess::pid).unwrap_or_default()
     }
 
     pub fn uptime_secs(&self) -> u64 {
-        self.process.started.elapsed().as_secs()
+        self.started_at.elapsed().as_secs()
     }
 
-    /// Проверяет, жив ли процесс ядра. `Some(причина)` — ядро завершилось само.
+    /// Проверяет состояние активного ядра или системной службы AmneziaWG.
     pub fn check(&mut self) -> Option<String> {
-        let status = self.process.poll_exit()?;
-        Some(self.process.exit_reason(&self.log_path, status))
+        if let Some(process) = &mut self.process {
+            let status = process.poll_exit()?;
+            return Some(process.exit_reason(&self.log_path, status));
+        }
+        self.awg.as_ref().and_then(crate::amneziawg::AwgProcess::check)
     }
 
-    /// Останавливает ядро и возвращает системный прокси. Идемпотентно.
+    /// Останавливает ядро/службу и возвращает системный прокси. Идемпотентно.
     pub fn shutdown(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
-        self.process.stop();
+        if let Some(process) = &mut self.process {
+            process.stop();
+        }
+        if let Some(awg) = &mut self.awg {
+            awg.stop();
+        }
         if self.proxy_applied {
             match crate::sysproxy::restore(&self.backup_path) {
                 Ok(_) => self.proxy_applied = false,
