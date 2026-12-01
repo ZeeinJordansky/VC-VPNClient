@@ -77,8 +77,9 @@ jobs:
           $env:GOARCH = "amd64"
           $env:CGO_ENABLED = "0"
           Push-Location tools/awg-helper
-          go mod tidy
+          go mod tidy -v
           if ($LASTEXITCODE -ne 0) { throw "Не удалось подготовить зависимости AmneziaWG и go.sum" }
+          if (-not (Select-String -Path go.sum -Pattern '^github\.com/amnezia-vpn/amneziawg-windows/v3 v3\.1\.20260814 h1:' -Quiet)) { throw "В go.sum отсутствует checksum исходного модуля AmneziaWG" }
           go mod verify
           if ($LASTEXITCODE -ne 0) { throw "Проверка зависимостей AmneziaWG не пройдена" }
           Pop-Location
