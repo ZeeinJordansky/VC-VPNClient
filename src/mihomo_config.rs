@@ -165,7 +165,24 @@ pub fn proxy(server: &Server, name: &str, resolved_ip: Option<IpAddr>) -> Value 
             }
             quic_tls(&mut m);
         }
-        Protocol::WireGuard => {
+        Protocol::Mieru => {
+            put(&mut m, "type", json!("mieru"));
+            if o.mieru_port_range.is_empty() {
+                put(&mut m, "port", json!(server.port));
+            } else {
+                m.remove("port");
+                put(&mut m, "port-range", json!(o.mieru_port_range));
+            }
+            put(&mut m, "transport", json!(o.mieru_transport.to_ascii_uppercase()));
+            put(&mut m, "username", json!(o.username));
+            put(&mut m, "password", json!(server.secret));
+            put(&mut m, "multiplexing", json!(o.mieru_multiplexing));
+            put(&mut m, "handshake-mode", json!(o.mieru_handshake_mode));
+            if !o.mieru_traffic_pattern.is_empty() {
+                put(&mut m, "traffic-pattern", json!(o.mieru_traffic_pattern));
+            }
+        }
+        Protocol::WireGuard | Protocol::AmneziaWg => {
             put(&mut m, "type", json!("wireguard"));
             put(&mut m, "private-key", json!(server.secret));
             put(&mut m, "public-key", json!(o.peer_public_key));
@@ -199,9 +216,8 @@ pub fn proxy(server: &Server, name: &str, resolved_ip: Option<IpAddr>) -> Value 
                 put(&mut m, "protocol-param", json!(o.ssr_protocol_param));
             }
         }
-        // NaiveProxy в mihomo нет (см. cores::support) — сюда не попадаем. На случай
-        // ошибки — заведомо нерабочий прокси (порт discard), а не DIRECT мимо VPN.
-        Protocol::Naive => {
+        // Эти типы обслуживаются sing-box или отдельным движком, не Mihomo.
+        Protocol::ShadowTls | Protocol::Ssh | Protocol::Tor | Protocol::Naive => {
             put(&mut m, "type", json!("socks5"));
             put(&mut m, "server", json!("127.0.0.1"));
             put(&mut m, "port", json!(9));
