@@ -186,6 +186,7 @@ pub struct VcApp {
     pub close_requested: bool,
     pub web_server: Option<WebServer>,
     pub frame_applied: Option<bool>,
+    border_applied: bool,
     pub ip: IpState,
     pub app_update: AppUpdate,
     /// Подписки, обновляемые по расписанию (без всплывающих уведомлений об успехе).
@@ -260,6 +261,7 @@ impl VcApp {
             close_requested: false,
             web_server: None,
             frame_applied: Some(custom_window_frame),
+            border_applied: false,
             ip: IpState::default(),
             app_update: AppUpdate::Idle,
             auto_subs: HashSet::new(),
