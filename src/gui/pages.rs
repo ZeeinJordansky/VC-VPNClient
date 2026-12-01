@@ -104,10 +104,17 @@ impl VcApp {
         if self.frame_applied != Some(self.settings.custom_window_frame) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(!self.settings.custom_window_frame));
             self.frame_applied = Some(self.settings.custom_window_frame);
+            self.border_applied = false;
         }
         if self.settings.custom_window_frame {
-            vc::platform::apply_custom_window_border();
+            // Win32/DWM-стили меняются только при включении рамки, а не на каждом кадре.
+            if !self.border_applied {
+                vc::platform::apply_custom_window_border();
+                self.border_applied = true;
+            }
             self.custom_titlebar(ui, &p);
+        } else {
+            self.border_applied = false;
         }
         if self.settings.close_behavior == CloseBehavior::Tray && self.tray_controller.is_none() {
             match vc::platform::TrayController::start() {
@@ -853,10 +860,16 @@ impl VcApp {
                 }
             });
         });
+        let mut server_counts = std::collections::HashMap::<&str, usize>::new();
+        for server in &self.profiles.servers {
+            if let Some(subscription_id) = server.subscription_id.as_deref() {
+                *server_counts.entry(subscription_id).or_default() += 1;
+            }
+        }
         let mut actions = Vec::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for sub in &self.profiles.subscriptions {
-                let count = self.profiles.servers.iter().filter(|s| s.subscription_id.as_deref() == Some(sub.id.as_str())).count();
+                let count = server_counts.get(sub.id.as_str()).copied().unwrap_or_default();
                 let updating = self.updating_subs.contains(&sub.id);
                 widgets::card(ui, p, |ui| {
                     ui.horizontal(|ui| {
