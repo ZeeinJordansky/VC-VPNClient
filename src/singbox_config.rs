@@ -152,7 +152,7 @@ pub fn outbound(server: &Server, tag: &str, resolved_ip: Option<IpAddr>) -> (Val
                 torrc["UseBridges"] = json!(1);
                 if let Some(lyrebird) = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("core").join("tor").join("lyrebird.exe"))) {
                     let transport = if o.tor_transport == "meek" { "meek_lite" } else { "snowflake" };
-                    torrc["ClientTransportPlugin"] = json!(format!("{transport} exec {}", lyrebird.to_string_lossy()));
+                    torrc["ClientTransportPlugin"] = json!(format!("{transport} exec \"{}\"", lyrebird.to_string_lossy()));
                 }
                 torrc["Bridge"] = json!(o.tor_bridge);
             }
