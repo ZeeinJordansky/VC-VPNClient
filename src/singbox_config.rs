@@ -113,6 +113,54 @@ pub fn outbound(server: &Server, tag: &str, resolved_ip: Option<IpAddr>) -> (Val
             }
             m.insert("tls".into(), tls(server, domain, false));
         }
+        Protocol::ShadowTls => {
+            base(&mut m, "shadowtls");
+            m.insert("version".into(), json!(3));
+            if !server.secret.is_empty() {
+                m.insert("password".into(), json!(server.secret));
+            }
+            m.insert("tls".into(), tls(server, domain, false));
+        }
+        Protocol::Ssh => {
+            base(&mut m, "ssh");
+            m.insert("user".into(), json!(o.username));
+            if !server.secret.is_empty() {
+                m.insert("password".into(), json!(server.secret));
+            }
+            if !o.ssh_private_key.is_empty() {
+                m.insert("private_key".into(), json!(o.ssh_private_key));
+            }
+            if !o.ssh_private_key_path.is_empty() {
+                m.insert("private_key_path".into(), json!(o.ssh_private_key_path));
+            }
+            if !o.ssh_private_key_passphrase.is_empty() {
+                m.insert("private_key_passphrase".into(), json!(o.ssh_private_key_passphrase));
+            }
+            if !o.ssh_host_key.is_empty() {
+                m.insert("host_key".into(), json!([o.ssh_host_key]));
+            }
+        }
+        Protocol::Tor => {
+            m.insert("type".into(), json!("tor"));
+            if let Some(executable) = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("core").join("tor").join("tor.exe"))) {
+                m.insert("executable_path".into(), json!(executable.to_string_lossy()));
+            }
+            let data_dir = std::env::temp_dir().join("VC-VPNClient").join("tor-data");
+            m.insert("data_directory".into(), json!(data_dir.to_string_lossy()));
+            let mut torrc = json!({ "ClientOnly": 1, "AvoidDiskWrites": 1 });
+            if !o.tor_bridge.is_empty() {
+                torrc["UseBridges"] = json!(1);
+                if let Some(lyrebird) = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("core").join("tor").join("lyrebird.exe"))) {
+                    let transport = if o.tor_transport == "meek" { "meek_lite" } else { "snowflake" };
+                    torrc["ClientTransportPlugin"] = json!(format!("{transport} exec {}", lyrebird.to_string_lossy()));
+                }
+                torrc["Bridge"] = json!(o.tor_bridge);
+            }
+            m.insert("torrc".into(), torrc);
+        }
+        Protocol::Mieru | Protocol::AmneziaWg => {
+            m.insert("type".into(), json!("block"));
+        }
         Protocol::WireGuard => {
             let mut peer = json!({
                 "address": address,
