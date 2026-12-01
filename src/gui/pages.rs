@@ -515,8 +515,12 @@ impl VcApp {
                     }
                     if let Conn::Connected(s) = &self.conn {
                         key(ui, "Ядро");
-                        let ver = self.core(s.core).version.clone().map(|v| format!(" {v}")).unwrap_or_default();
-                        val(ui, &format!("{}{ver}", s.core.label()), p.text);
+                        let ver = if s.external_engine {
+                            String::new()
+                        } else {
+                            self.core(s.core).version.clone().map(|v| format!(" {v}")).unwrap_or_default()
+                        };
+                        val(ui, &format!("{}{ver}", s.engine_label), p.text);
                         ui.end_row();
                         key(ui, "Подключение");
                         let t = match s.mode {
@@ -1515,7 +1519,7 @@ impl VcApp {
         } else {
             let installed = self.core(kind).path.is_some();
             let label = if installed { "Обновить".to_string() } else { format!("Скачать {}", kind.label()) };
-            let in_use = matches!(&self.conn, Conn::Connected(s) if s.core == kind) || self.is_busy();
+            let in_use = matches!(&self.conn, Conn::Connected(s) if !s.external_engine && s.core == kind) || self.is_busy();
             let other_loading = self.cores.iter().any(|c| c.progress.is_some());
             if ui
                 .add_enabled(!in_use && !other_loading, egui::Button::new(label))
