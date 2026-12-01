@@ -28,6 +28,13 @@ pub enum Protocol {
     Naive,
     /// ShadowsocksR (устаревший, есть только в mihomo).
     Ssr,
+    #[serde(rename = "shadowtls")]
+    ShadowTls,
+    Mieru,
+    Ssh,
+    Tor,
+    #[serde(rename = "amneziawg")]
+    AmneziaWg,
 }
 
 impl Protocol {
@@ -45,12 +52,17 @@ impl Protocol {
             Protocol::AnyTls => "AnyTLS",
             Protocol::Naive => "NaiveProxy",
             Protocol::Ssr => "ShadowsocksR",
+            Protocol::ShadowTls => "ShadowTLS v3",
+            Protocol::Mieru => "Mieru",
+            Protocol::Ssh => "SSH-туннель",
+            Protocol::Tor => "Tor",
+            Protocol::AmneziaWg => "AmneziaWG",
         }
     }
 
     /// Протоколы поверх UDP/QUIC: TCP-пинг до них ничего не говорит.
     pub fn is_udp_based(self) -> bool {
-        matches!(self, Protocol::Hysteria | Protocol::Hysteria2 | Protocol::Tuic | Protocol::WireGuard)
+        matches!(self, Protocol::Hysteria | Protocol::Hysteria2 | Protocol::Tuic | Protocol::WireGuard | Protocol::AmneziaWg)
     }
 }
 
@@ -94,6 +106,18 @@ pub struct ProtoOpts {
     /// SSR: протокол и его параметр.
     pub ssr_protocol: String,
     pub ssr_protocol_param: String,
+    pub mieru_transport: String,
+    pub mieru_port_range: String,
+    pub mieru_multiplexing: String,
+    pub mieru_handshake_mode: String,
+    pub mieru_traffic_pattern: String,
+    pub ssh_private_key: String,
+    pub ssh_private_key_path: String,
+    pub ssh_private_key_passphrase: String,
+    pub ssh_host_key: String,
+    pub tor_transport: String,
+    pub tor_bridge: String,
+    pub awg_config: String,
 }
 
 /// Параметры транспорта и шифрования (streamSettings в терминах xray).
@@ -172,6 +196,11 @@ impl Server {
         }
         if !self.opts.plugin.is_empty() {
             parts.push(self.opts.plugin.clone());
+        }
+        match self.protocol {
+            Protocol::Mieru if !self.opts.mieru_transport.is_empty() => parts.push(self.opts.mieru_transport.clone()),
+            Protocol::Tor if !self.opts.tor_transport.is_empty() => parts.push(self.opts.tor_transport.to_ascii_uppercase()),
+            _ => {}
         }
         parts.join(" · ")
     }
