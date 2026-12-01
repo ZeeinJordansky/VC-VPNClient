@@ -395,17 +395,29 @@ impl VcApp {
             self.page = Page::Servers;
             return;
         };
-        match vc::cores::choose_installed(&server, &self.settings, &self.paths.core_dir()) {
-            Choice::Use { .. } => self.need_core = None,
-            Choice::Need(kind) => {
-                self.need_core = Some(kind);
-                self.toast(format!("Для этого сервера нужно ядро {} — скачайте его кнопкой на главной", kind.label()), ToastKind::Error);
+        if server.protocol == vc::model::Protocol::AmneziaWg {
+            self.need_core = None;
+            if self.settings.mode != VpnMode::Tun {
+                self.last_error = Some("AmneziaWG работает в режиме «Весь трафик» (TUN). Переключите режим в настройках.".into());
                 return;
             }
-            Choice::Unsupported(reason) => {
-                self.need_core = None;
-                self.last_error = Some(reason);
+            if !self.is_admin {
+                self.last_error = Some("Для AmneziaWG нужны права администратора.".into());
                 return;
+            }
+        } else {
+            match vc::cores::choose_installed(&server, &self.settings, &self.paths.core_dir()) {
+                Choice::Use { .. } => self.need_core = None,
+                Choice::Need(kind) => {
+                    self.need_core = Some(kind);
+                    self.toast(format!("Для этого сервера нужно ядро {} — скачайте его кнопкой на главной", kind.label()), ToastKind::Error);
+                    return;
+                }
+                Choice::Unsupported(reason) => {
+                    self.need_core = None;
+                    self.last_error = Some(reason);
+                    return;
+                }
             }
         }
         if self.settings.mode == VpnMode::Tun && !self.is_admin {
