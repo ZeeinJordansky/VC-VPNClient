@@ -5,7 +5,6 @@
 
 use super::theme::Palette;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, epaint::QuadraticBezierShape, pos2, vec2};
-use std::sync::OnceLock;
 use vc::worldmap;
 
 pub struct Marker {
@@ -15,34 +14,59 @@ pub struct Marker {
     pub primary: bool,
 }
 
-fn cells() -> &'static [(u8, u8)] {
-    static CELLS: OnceLock<Vec<(u8, u8)>> = OnceLock::new();
-    CELLS.get_or_init(|| worldmap::land_cells().map(|(c, r)| (c as u8, r as u8)).collect())
+/// Один раз строит альфа-текстуру карты. При прокрутке интерфейс рисует
+/// один textured quad вместо нескольких тысяч отдельных графических фигур.
+pub fn load_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    const WIDTH: usize = 960;
+    const HEIGHT: usize = 376;
+    const SCALE: f32 = 4.0;
+    const DOT_RADIUS: f32 = 2.7;
+
+    let mut pixels = vec![Color32::TRANSPARENT; WIDTH * HEIGHT];
+    for (col, row) in worldmap::land_cells() {
+        let center_x = ((col as f32 + 0.5) * SCALE).round() as i32;
+        let center_y = ((row as f32 + 0.5) * SCALE).round() as i32;
+        for dy in -3..=3 {
+            for dx in -3..=3 {
+                let x = center_x + dx;
+                let y = center_y + dy;
+                if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 {
+                    continue;
+                }
+                let distance = ((dx * dx + dy * dy) as f32).sqrt();
+                let alpha = ((DOT_RADIUS + 0.5 - distance).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if alpha > 0 {
+                    pixels[y as usize * WIDTH + x as usize] =
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+                }
+            }
+        }
+    }
+
+    let image = egui::ColorImage::new([WIDTH, HEIGHT], pixels);
+    ctx.load_texture("vc-world-map", image, egui::TextureOptions::LINEAR)
 }
 
 /// Рисует карту шириной `width`; высота определяется пропорциями сетки.
-pub fn show(ui: &mut Ui, p: &Palette, width: f32, markers: &[Marker]) {
+pub fn show(ui: &mut Ui, p: &Palette, width: f32, markers: &[Marker], texture: &egui::TextureHandle) {
     let height = (width / worldmap::aspect()).round();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter_at(rect.expand(2.0));
-    let cell = rect.width() / worldmap::COLS as f32;
-    let dot_r = (cell * 0.27).clamp(0.55, 2.0);
     let land = if p.bg.r() < 128 { Color32::from_rgb(0x3A, 0x47, 0x4E) } else { Color32::from_rgb(0xB9, 0xC4, 0xC9) };
     let to_pos = |lat: f64, lon: f64| -> Pos2 {
         let (x, y) = worldmap::project(lat, lon);
         pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height())
     };
 
-    let cell_h = rect.height() / worldmap::ROWS as f32;
-    let mut shapes = Vec::with_capacity(cells().len());
-    for &(c, r) in cells() {
-        let center = pos2(rect.left() + (c as f32 + 0.5) * cell, rect.top() + (r as f32 + 0.5) * cell_h);
-        shapes.push(Shape::circle_filled(center, dot_r, land));
-    }
-    painter.extend(shapes);
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        land,
+    );
 
     // Дуга «вы → выход VPN» — по квадратичной кривой, приподнятой над прямой.
     let home = markers.iter().find(|m| !m.primary);

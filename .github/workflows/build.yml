@@ -115,7 +115,10 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } elseif ($env:GITHUB_REF_NAME.StartsWith("release-v")) { $env:GITHUB_REF_NAME.Substring(8) } else { "dev" }
+          $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $versionLine) { throw "Не удалось определить версию из Cargo.toml" }
+          $version = $versionLine.Matches[0].Groups[1].Value
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v$version" }
           New-Item -ItemType Directory -Force dist/VC-VPNClient/core | Out-Null
           Copy-Item target/release/VC.exe dist/VC-VPNClient/
           Copy-Item target/release/vclient.exe dist/VC-VPNClient/
@@ -159,14 +162,17 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release-v')
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release-v') || github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
           $npmPackage = Get-ChildItem dist/*.tgz | Select-Object -First 1
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:GITHUB_REF_NAME.Substring(8) }
+          $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $versionLine) { throw "Не удалось определить версию релиза из Cargo.toml" }
+          $version = $versionLine.Matches[0].Groups[1].Value
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v$version" }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --target $env:GITHUB_SHA --title "VC - VPNClient $tag" --notes-file RELEASE_NOTES.md

@@ -234,7 +234,7 @@ pub fn order(preferred: CoreKind) -> Vec<CoreKind> {
 
 /// Выбирает ядро для сервера. `installed` сообщает, установлено ли ядро.
 pub fn choose(server: &Server, settings: &Settings, installed: &dyn Fn(CoreKind) -> bool) -> Choice {
-    let pref = settings.core;
+    let pref = settings.engine_profile.core().unwrap_or(settings.core);
     if !settings.core_fallback {
         return match support(pref, server) {
             Support::No(reason) => Choice::Unsupported(format!(

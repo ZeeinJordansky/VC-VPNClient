@@ -6,10 +6,11 @@
 //! это проверка расписания при перерисовке окна плюс отложенная перерисовка
 //! к ближайшему сроку (`request_repaint_after`), без отдельного потока-таймера.
 
+use super::netmap;
 use super::theme;
 use super::web::{WebCommand, WebServer};
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use vc::connect::Session;
 use vc::core_install::Progress;
 use vc::geoip::IpInfo;
 use vc::cores::Choice;
-use vc::model::{CoreKind, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
+use vc::model::{CoreKind, EngineProfile, Profiles, Server, Settings, Subscription, VpnMode, new_id, unix_now};
 use vc::procs::KillReport;
 use vc::self_update::Release;
 use vc::storage::Paths;
@@ -95,6 +96,17 @@ const AUTO_START_DELAY: Duration = Duration::from_secs(5);
 const AUTO_EVAL_EVERY: Duration = Duration::from_secs(60);
 /// Проверка новой версии VC — раз в сутки.
 const APP_UPDATE_EVERY_SECS: u64 = 24 * 3600;
+const MAX_COUNTRY_LOOKUPS_IN_FLIGHT: usize = 2;
+const MAX_COUNTRY_LOOKUP_QUEUE: usize = 48;
+
+fn build_server_search_index(profiles: &Profiles) -> HashMap<String, (String, String)> {
+    profiles.servers.iter().map(|server| {
+        (
+            server.id.clone(),
+            (server.name.to_lowercase(), server.address.to_lowercase()),
+        )
+    }).collect()
+}
 
 pub enum Conn {
     Idle,
@@ -170,6 +182,9 @@ pub struct VcApp {
     pub server_flags: HashMap<String, egui::TextureHandle>,
     pub auto_select_pending: bool,
     server_country_requested: HashSet<String>,
+    server_country_queue: VecDeque<String>,
+    server_country_active: usize,
+    pub server_search_index: HashMap<String, (String, String)>,
     pub tray_controller: Option<vc::platform::TrayController>,
     /// Xray, sing-box, mihomo — в порядке `CoreKind::ALL`.
     pub cores: [CoreInfo; 3],
@@ -182,6 +197,8 @@ pub struct VcApp {
     pub tun_dns_edit: String,
     pub instance_guard: Option<vc::platform::InstanceGuard>,
     pub logo: Option<egui::TextureHandle>,
+    pub banner: Option<egui::TextureHandle>,
+    pub world_map: egui::TextureHandle,
     pub reconnect_pending: bool,
     pub close_requested: bool,
     pub web_server: Option<WebServer>,
@@ -208,6 +225,7 @@ impl VcApp {
             }
         }
         let profiles = paths.load_profiles();
+        let server_search_index = build_server_search_index(&profiles);
         let custom_window_frame = settings.custom_window_frame;
         let ui_scale_percent = settings.ui_scale_percent;
         theme::install_fonts(&cc.egui_ctx);
@@ -222,6 +240,8 @@ impl VcApp {
         let (tx, rx) = channel();
         let notifier = Notifier { tx, ctx: cc.egui_ctx.clone() };
         let logo = load_logo(&cc.egui_ctx);
+        let banner = load_banner(&cc.egui_ctx);
+        let world_map = netmap::load_texture(&cc.egui_ctx);
         let mut app = VcApp {
             tun_dns_edit: settings.tun_dns.clone(),
             saved_settings: settings.clone(),
@@ -248,6 +268,9 @@ impl VcApp {
             server_flags: HashMap::new(),
             auto_select_pending: false,
             server_country_requested: HashSet::new(),
+            server_country_queue: VecDeque::new(),
+            server_country_active: 0,
+            server_search_index,
             tray_controller: None,
             cores: Default::default(),
             need_core: None,
@@ -257,6 +280,8 @@ impl VcApp {
             is_admin: vc::platform::is_elevated(),
             instance_guard: guard,
             logo,
+            banner,
+            world_map,
             reconnect_pending: false,
             close_requested: false,
             web_server: None,
@@ -344,6 +369,7 @@ impl VcApp {
     }
 
     pub fn save_profiles(&mut self) {
+        self.server_search_index = build_server_search_index(&self.profiles);
         if let Err(e) = self.paths.save_profiles(&self.profiles) {
             log::error!("Не удалось сохранить серверы: {e}");
             self.toast(format!("Не удалось сохранить серверы: {e}"), ToastKind::Error);
@@ -397,6 +423,12 @@ impl VcApp {
             self.page = Page::Servers;
             return;
         };
+        if self.settings.engine_profile == EngineProfile::AmneziaWg
+            && server.protocol != vc::model::Protocol::AmneziaWg
+        {
+            self.last_error = Some("Профиль AmneziaWG предназначен для импортированных конфигураций AmneziaWG.".into());
+            return;
+        }
         if server.protocol == vc::model::Protocol::AmneziaWg {
             self.need_core = None;
             if self.settings.mode != VpnMode::Tun {
@@ -775,22 +807,40 @@ impl VcApp {
     }
 
     pub fn request_server_country(&mut self, id: &str) {
-        if self.server_country_requested.contains(id) || self.server_countries.contains_key(id) {
+        if self.server_country_requested.contains(id)
+            || self.server_countries.contains_key(id)
+            || self.server_country_queue.len() >= MAX_COUNTRY_LOOKUP_QUEUE
+        {
             return;
         }
-        let Some(address) = self.profiles.server(id).map(|server| server.address.clone()) else {
+        if self.profiles.server(id).is_none() {
             return;
-        };
+        }
         self.server_country_requested.insert(id.to_string());
-        let id = id.to_string();
-        let notifier = self.notifier();
-        spawn("vc-country", move || {
-            let result = vc::geoip::lookup_server(&address).map(|(code, name)| {
-                let image = vc::geoip::download_country_flag(&code).ok();
-                (code, name, image)
+        self.server_country_queue.push_back(id.to_string());
+        self.start_country_lookup_workers();
+    }
+
+    /// Прокрутка большого списка не должна запускать десятки DNS/HTTP-потоков.
+    fn start_country_lookup_workers(&mut self) {
+        while self.server_country_active < MAX_COUNTRY_LOOKUPS_IN_FLIGHT {
+            let Some(id) = self.server_country_queue.pop_front() else {
+                break;
+            };
+            let Some(address) = self.profiles.server(&id).map(|server| server.address.clone()) else {
+                self.server_country_requested.remove(&id);
+                continue;
+            };
+            self.server_country_active += 1;
+            let notifier = self.notifier();
+            spawn("vc-country", move || {
+                let result = vc::geoip::lookup_server(&address).map(|(code, name)| {
+                    let image = vc::geoip::download_country_flag(&code).ok();
+                    (code, name, image)
+                });
+                notifier.send(Event::ServerCountry(id, result));
             });
-            notifier.send(Event::ServerCountry(id, result));
-        });
+        }
     }
 
     // ---------- Ядро ----------
@@ -977,6 +1027,7 @@ impl VcApp {
                     self.pings.insert(id, state);
                 }
                 Event::ServerCountry(id, result) => {
+                    self.server_country_active = self.server_country_active.saturating_sub(1);
                     if self.profiles.server(&id).is_some() {
                         match result {
                             Ok((code, name, bytes)) => {
@@ -1279,6 +1330,7 @@ impl VcApp {
                 }
             }
         }
+        self.start_country_lookup_workers();
         if self.auto_select_pending && !self.pinging() {
             self.finish_auto_select();
         }
@@ -1633,14 +1685,21 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 }
 
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let img = image::load_from_memory(include_bytes!("../../assets/logo_128.png")).ok()?.to_rgba8();
+    let img = image::load_from_memory(include_bytes!("../../assets/logo_128.jpg")).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture("vc-logo", color, egui::TextureOptions::LINEAR))
 }
 
+fn load_banner(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(include_bytes!("../../assets/banner.jpg")).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture("vc-banner", color, egui::TextureOptions::LINEAR))
+}
+
 pub fn window_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(include_bytes!("../../assets/logo_128.png")).ok()?.to_rgba8();
+    let img = image::load_from_memory(include_bytes!("../../assets/logo_128.jpg")).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(egui::IconData { rgba: img.into_raw(), width: w, height: h })
 }

@@ -6,7 +6,7 @@ use super::theme::{self, Palette, strong};
 use super::widgets::{self, Icon, PowerState};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
 use vc::cores::Choice;
-use vc::model::{CloseBehavior, CoreKind, LOG_LEVELS, PingMode, Theme, VpnMode};
+use vc::model::{CloseBehavior, CoreKind, EngineProfile, LOG_LEVELS, PingMode, Theme, VpnMode};
 
 /// Действия, собранные во время отрисовки списков и применяемые после неё
 /// (чтобы не держать заимствование данных во время изменения).
@@ -231,16 +231,21 @@ impl VcApp {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.horizontal(|ui| {
-            if let Some(logo) = &self.logo {
-                ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(34.0, 34.0)));
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("VC").font(strong(18.0)).color(p.text));
-                ui.label(RichText::new("VPNClient").size(12.0).color(p.muted));
+        if let Some(banner) = &self.banner {
+            let width = ui.available_width();
+            ui.add(egui::Image::new(banner).fit_to_exact_size(vec2(width, width * 640.0 / 1493.0)));
+        } else {
+            ui.horizontal(|ui| {
+                if let Some(logo) = &self.logo {
+                    ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(34.0, 34.0)));
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new("VC").font(strong(18.0)).color(p.text));
+                    ui.label(RichText::new("VPNClient").size(12.0).color(p.muted));
+                });
             });
-        });
+        }
         ui.add_space(22.0);
         ui.spacing_mut().item_spacing.y = 4.0;
         let items = [
@@ -472,7 +477,7 @@ impl VcApp {
                 markers.push(netmap::Marker { lat, lon, label, primary: true });
             }
             let w = ui.available_width();
-            netmap::show(ui, p, w, &markers);
+            netmap::show(ui, p, w, &markers, &self.world_map);
             ui.add_space(10.0);
 
             if !self.settings.show_ip_info {
@@ -692,7 +697,10 @@ impl VcApp {
                 None => true,
                 Some(f) => &s.subscription_id == f,
             })
-            .filter(|(_, s)| q.is_empty() || s.name.to_lowercase().contains(&q) || s.address.to_lowercase().contains(&q))
+            .filter(|(_, server)| {
+                q.is_empty() || self.server_search_index.get(&server.id)
+                    .is_some_and(|(name, address)| name.contains(&q) || address.contains(&q))
+            })
             .map(|(i, _)| i)
             .collect();
         if self.sort_by_ping {
@@ -867,72 +875,78 @@ impl VcApp {
             }
         }
         let mut actions = Vec::new();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for sub in &self.profiles.subscriptions {
-                let count = server_counts.get(sub.id.as_str()).copied().unwrap_or_default();
-                let updating = self.updating_subs.contains(&sub.id);
-                widgets::card(ui, p, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.add(egui::Label::new(RichText::new(&sub.name).font(strong(15.0)).color(p.text)).truncate());
-                            ui.label(RichText::new(widgets::mask_url(&sub.url)).color(p.muted).size(12.5).monospace());
-                            if let Some(description) = sub.description.as_deref().filter(|v| !v.trim().is_empty()) {
-                                ui.add(egui::Label::new(RichText::new(description).color(p.muted).size(12.5)).wrap());
-                            }
-                            let mut info = vec![format!("серверов: {count}")];
-                            match sub.updated_at {
-                                Some(t) => info.push(format!("обновлено {}", widgets::ago(t))),
-                                None => info.push("ещё не обновлялась".into()),
-                            }
-                            if let Some(u) = &sub.user_info {
-                                let used = u.upload.unwrap_or(0).saturating_add(u.download.unwrap_or(0));
-                                match u.total {
-                                    Some(t) if t > 0 => {
-                                        info.push(format!("трафик {} из {}", widgets::human_bytes(used), widgets::human_bytes(t)));
-                                        let fraction = (used as f64 / t as f64).clamp(0.0, 1.0) as f32;
-                                        ui.add(
-                                            egui::ProgressBar::new(fraction)
-                                                .desired_width(280.0)
-                                                .text(format!("{:.0}% · {} / {}", fraction * 100.0, widgets::human_bytes(used), widgets::human_bytes(t))),
-                                        );
-                                    },
-                                    _ if used > 0 => info.push(format!("трафик {}", widgets::human_bytes(used))),
-                                    _ => {}
+        const SUBSCRIPTION_ROW_HEIGHT: f32 = 146.0;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+            ui,
+            SUBSCRIPTION_ROW_HEIGHT + 6.0,
+            self.profiles.subscriptions.len(),
+            |ui, range| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for index in range {
+                    let sub = &self.profiles.subscriptions[index];
+                    let count = server_counts.get(sub.id.as_str()).copied().unwrap_or_default();
+                    let updating = self.updating_subs.contains(&sub.id);
+                    widgets::card(ui, p, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.add(egui::Label::new(RichText::new(&sub.name).font(strong(15.0)).color(p.text)).truncate());
+                                ui.add(egui::Label::new(RichText::new(widgets::mask_url(&sub.url)).color(p.muted).size(12.5).monospace()).truncate());
+                                if let Some(description) = sub.description.as_deref().filter(|value| !value.trim().is_empty()) {
+                                    ui.add(egui::Label::new(RichText::new(description).color(p.muted).size(12.0)).truncate());
                                 }
-                                if let Some(e) = u.expire.filter(|e| *e > 0) {
-                                    info.push(format!("до {}", widgets::date_from_unix(e)));
+                                let mut info = vec![format!("серверов: {count}")];
+                                match sub.updated_at {
+                                    Some(timestamp) => info.push(format!("обновлено {}", widgets::ago(timestamp))),
+                                    None => info.push("ещё не обновлялась".into()),
                                 }
-                            }
-                            ui.label(RichText::new(info.join(" · ")).color(p.muted).size(12.5));
-                            for error in sub.parse_errors.iter().take(3) {
-                                ui.add(egui::Label::new(RichText::new(format!("Пропущена запись: {error}")).color(p.muted).size(12.0)).wrap());
-                            }
-                            if let Some(e) = &sub.last_error {
-                                ui.add(egui::Label::new(RichText::new(format!("Ошибка: {e}")).color(p.danger).size(12.5)).wrap());
-                            }
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            if widgets::small_button(ui, "Подробнее").clicked() {
-                                actions.push(Action::ViewSubscription(sub.id.clone()));
-                            }
-                            if widgets::small_button(ui, "Удалить").clicked() {
-                                actions.push(Action::AskDeleteSub(sub.id.clone()));
-                            }
-                            if widgets::small_button(ui, "Копировать адрес").clicked() {
-                                actions.push(Action::CopySubUrl(sub.id.clone()));
-                            }
-                            if updating {
-                                ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-                            } else if widgets::small_button(ui, "Обновить").clicked() {
-                                actions.push(Action::UpdateSub(sub.id.clone()));
-                            }
+                                let mut progress = None;
+                                if let Some(user_info) = &sub.user_info {
+                                    let used = user_info.upload.unwrap_or(0).saturating_add(user_info.download.unwrap_or(0));
+                                    match user_info.total {
+                                        Some(total) if total > 0 => {
+                                            info.push(format!("трафик {} из {}", widgets::human_bytes(used), widgets::human_bytes(total)));
+                                            progress = Some((used as f64 / total as f64).clamp(0.0, 1.0) as f32);
+                                        }
+                                        _ if used > 0 => info.push(format!("трафик {}", widgets::human_bytes(used))),
+                                        _ => {}
+                                    }
+                                    if let Some(expire) = user_info.expire.filter(|value| *value > 0) {
+                                        info.push(format!("до {}", widgets::date_from_unix(expire)));
+                                    }
+                                }
+                                ui.add(egui::Label::new(RichText::new(info.join(" · ")).color(p.muted).size(12.0)).truncate());
+                                if let Some(fraction) = progress {
+                                    ui.add(egui::ProgressBar::new(fraction).desired_width(260.0).text(format!("{:.0}%", fraction * 100.0)));
+                                }
+                                if let Some(error) = &sub.last_error {
+                                    ui.add(egui::Label::new(RichText::new(format!("Ошибка: {error}")).color(p.danger).size(12.0)).truncate());
+                                } else if !sub.parse_errors.is_empty() {
+                                    ui.label(RichText::new(format!("Пропущено записей: {}", sub.parse_errors.len())).color(p.muted).size(12.0));
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                if widgets::small_button(ui, "Подробнее").clicked() {
+                                    actions.push(Action::ViewSubscription(sub.id.clone()));
+                                }
+                                if widgets::small_button(ui, "Удалить").clicked() {
+                                    actions.push(Action::AskDeleteSub(sub.id.clone()));
+                                }
+                                if widgets::small_button(ui, "Копировать адрес").clicked() {
+                                    actions.push(Action::CopySubUrl(sub.id.clone()));
+                                }
+                                if updating {
+                                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                                } else if widgets::small_button(ui, "Обновить").clicked() {
+                                    actions.push(Action::UpdateSub(sub.id.clone()));
+                                }
+                            });
                         });
                     });
-                });
-                ui.add_space(6.0);
-            }
-        });
+                    ui.add_space(6.0);
+                }
+            },
+        );
         self.apply_actions(actions);
     }
 
@@ -1482,21 +1496,42 @@ impl VcApp {
     }
 
     fn settings_cores(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.label(RichText::new("Через какое ядро подключаться").color(p.text));
-        ui.add_space(4.0);
-        let mut core = self.settings.core;
-        let options: Vec<(CoreKind, &str)> = CoreKind::ALL.iter().map(|k| (*k, k.label())).collect();
-        if widgets::segmented(ui, p, &mut core, &options, true) {
-            self.settings.core = core;
+        ui.label(RichText::new("Предпочитаемый движок подключения").color(p.text));
+        let mut profile = self.settings.engine_profile;
+        egui::ComboBox::from_id_salt("vc-engine-profile")
+            .selected_text(profile.label())
+            .width(320.0)
+            .show_ui(ui, |ui| {
+                for option in EngineProfile::ALL {
+                    ui.selectable_value(&mut profile, option, option.label());
+                }
+            });
+        if profile != self.settings.engine_profile {
+            self.settings.engine_profile = profile;
+            if let Some(core) = profile.core() {
+                self.settings.core = core;
+            }
+            if profile == EngineProfile::Automatic {
+                self.settings.core_fallback = true;
+            }
         }
-        ui.add_space(4.0);
-        ui.checkbox(&mut self.settings.core_fallback, "Автовыбор ядра, если выбранное не поддерживает сервер");
-        ui.label(
-            RichText::new("Например, TUIC, AnyTLS и транспорты h2/QUIC работают через sing-box, ShadowsocksR — через mihomo.")
-                .size(12.0)
-                .color(p.muted),
-        );
+
+        let hint = match profile {
+            EngineProfile::Automatic => "VC подбирает совместимое ядро по протоколу. Основное предпочтение — Xray; можно переключить его ниже.",
+            EngineProfile::Xray => "Xray Core — универсальное ядро для поддерживаемых TCP/REALITY/WS и WireGuard-подключений.",
+            EngineProfile::SingBox => "sing-box обслуживает совместимые ссылки, а также ShadowTLS v3, SSH-туннели и Tor с мостами Snowflake/Meek.",
+            EngineProfile::Mihomo => "Mihomo — универсальное ядро, включая ShadowsocksR и Mieru.",
+            EngineProfile::AmneziaWg => "AmneziaWG запускается отдельной официальной Windows-службой для импортированных .conf; нужны TUN и права администратора.",
+            EngineProfile::ShadowTls => "ShadowTLS v3 выполняется через sing-box. Этот профиль задаёт sing-box как предпочтительное ядро.",
+            EngineProfile::Mieru => "Mieru выполняется через mihomo. Этот профиль задаёт mihomo как предпочтительное ядро.",
+            EngineProfile::Ssh => "SSH-туннели выполняются через sing-box. Этот профиль задаёт sing-box как предпочтительное ядро.",
+            EngineProfile::Tor => "Tor, Snowflake и Meek выполняются через sing-box и Tor Expert Bundle.",
+        };
+        ui.label(RichText::new(hint).size(12.0).color(p.muted));
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.settings.core_fallback, "Автовыбор другого ядра, если выбранное не поддерживает сервер");
         ui.add_space(10.0);
+
         egui::Grid::new("vc-cores-grid").num_columns(3).spacing([18.0, 10.0]).show(ui, |ui| {
             for kind in CoreKind::ALL {
                 ui.label(RichText::new(kind.label()).font(strong(13.5)).color(p.text));
@@ -1512,52 +1547,9 @@ impl VcApp {
                 ui.end_row();
             }
         });
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("Движки дополнительных протоколов").font(strong(13.5)).color(p.text));
-        ui.label(RichText::new("Это не отдельные универсальные ядра: VC выбирает совместимый движок по типу ссылки. Можно быстро переключить основное предпочтение ниже.").size(12.0).color(p.muted));
-
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("ShadowTLS v3 · SSH · Tor / Snowflake / Meek").color(p.text));
-                ui.label(RichText::new("Выполняются через sing-box; Tor использует Tor Expert Bundle.").size(12.0).color(p.muted));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.settings.core == CoreKind::SingBox {
-                    ui.label(RichText::new("Выбрано").color(p.accent).size(12.0));
-                } else if widgets::small_button(ui, "Выбрать sing-box").clicked() {
-                    self.settings.core = CoreKind::SingBox;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Mieru").color(p.text));
-                ui.label(RichText::new("Работает через mihomo (TCP и UDP).").size(12.0).color(p.muted));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.settings.core == CoreKind::Mihomo {
-                    ui.label(RichText::new("Выбрано").color(p.accent).size(12.0));
-                } else if widgets::small_button(ui, "Выбрать mihomo").clicked() {
-                    self.settings.core = CoreKind::Mihomo;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("AmneziaWG").color(p.text));
-                ui.label(RichText::new("Отдельная официальная Windows-служба; выбирается автоматически для импортированного .conf. Нужны TUN и права администратора.").size(12.0).color(p.muted));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Отдельный движок").color(p.accent).size(12.0));
-            });
-        });
-
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.label(
-            RichText::new("Универсальные ядра скачиваются по кнопке из официальных релизов GitHub с проверкой SHA-256. Специализированные движки поставляются отдельно или используются через совместимое ядро.")
+            RichText::new("Базовые исполняемые файлы Xray, sing-box и mihomo скачиваются из официальных релизов GitHub с проверкой SHA-256. ShadowTLS, Mieru, SSH и Tor используют совместимое базовое ядро; AmneziaWG поставляется отдельной службой.")
                 .size(12.0)
                 .color(p.muted),
         );

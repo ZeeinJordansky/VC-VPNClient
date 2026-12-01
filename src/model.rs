@@ -367,6 +367,61 @@ pub enum CoreKind {
     Mihomo,
 }
 
+/// Выбор универсального или специализированного движка подключения.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineProfile {
+    #[default]
+    Automatic,
+    Xray,
+    SingBox,
+    Mihomo,
+    AmneziaWg,
+    ShadowTls,
+    Mieru,
+    Ssh,
+    Tor,
+}
+
+impl EngineProfile {
+    pub const ALL: [EngineProfile; 9] = [
+        EngineProfile::Automatic,
+        EngineProfile::Xray,
+        EngineProfile::SingBox,
+        EngineProfile::Mihomo,
+        EngineProfile::AmneziaWg,
+        EngineProfile::ShadowTls,
+        EngineProfile::Mieru,
+        EngineProfile::Ssh,
+        EngineProfile::Tor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineProfile::Automatic => "Автоматически по протоколу",
+            EngineProfile::Xray => "Xray Core",
+            EngineProfile::SingBox => "sing-box",
+            EngineProfile::Mihomo => "Mihomo",
+            EngineProfile::AmneziaWg => "AmneziaWG Windows service",
+            EngineProfile::ShadowTls => "ShadowTLS v3 · sing-box",
+            EngineProfile::Mieru => "Mieru · mihomo",
+            EngineProfile::Ssh => "SSH-туннели · sing-box",
+            EngineProfile::Tor => "Tor / Snowflake / Meek · sing-box",
+        }
+    }
+
+    /// Специализированные профили направляют подключение в фактическое ядро.
+    /// AmneziaWG использует отдельную службу и не является CoreKind.
+    pub fn core(self) -> Option<CoreKind> {
+        match self {
+            EngineProfile::Automatic | EngineProfile::AmneziaWg => None,
+            EngineProfile::Xray => Some(CoreKind::Xray),
+            EngineProfile::SingBox | EngineProfile::ShadowTls | EngineProfile::Ssh | EngineProfile::Tor => Some(CoreKind::SingBox),
+            EngineProfile::Mihomo | EngineProfile::Mieru => Some(CoreKind::Mihomo),
+        }
+    }
+}
+
 impl CoreKind {
     pub const ALL: [CoreKind; 3] = [CoreKind::Xray, CoreKind::SingBox, CoreKind::Mihomo];
 
@@ -445,8 +500,10 @@ pub struct Settings {
     pub show_ip_info: bool,
     /// Завершать оставшийся без VC процесс xray при запуске.
     pub kill_stale_xray: bool,
-    /// Предпочитаемое ядро.
+    /// Предпочитаемое универсальное или специализированное ядро.
     pub core: CoreKind,
+    /// Профиль движка; старые конфигурации автоматически получают Automatic.
+    pub engine_profile: EngineProfile,
     /// Брать другое установленное ядро, если выбранное не поддерживает сервер.
     pub core_fallback: bool,
     pub ping_mode: PingMode,
@@ -493,6 +550,7 @@ impl Default for Settings {
             show_ip_info: true,
             kill_stale_xray: true,
             core: CoreKind::Xray,
+            engine_profile: EngineProfile::Automatic,
             core_fallback: true,
             ping_mode: PingMode::Real,
             ping_mode_manual: false,
@@ -746,11 +804,23 @@ mod tests {
         // новые поля версии 0.2 получают значения по умолчанию
         assert!(s.auto_update_subs && s.auto_update_app && s.show_ip_info && s.kill_stale_xray);
         assert_eq!(s.core, CoreKind::Xray);
+        assert_eq!(s.engine_profile, EngineProfile::Automatic);
         assert!(s.core_fallback);
         assert_eq!(s.sub_update_hours, 12);
         assert_eq!(s.custom_accent_color, [0x25, 0xB8, 0x94]);
         assert_eq!(s.ui_scale_percent, 100);
         assert_eq!(s.close_behavior, CloseBehavior::Exit);
+    }
+
+    #[test]
+    fn engine_profiles_resolve_to_the_real_runtime() {
+        assert_eq!(EngineProfile::Xray.core(), Some(CoreKind::Xray));
+        assert_eq!(EngineProfile::ShadowTls.core(), Some(CoreKind::SingBox));
+        assert_eq!(EngineProfile::Ssh.core(), Some(CoreKind::SingBox));
+        assert_eq!(EngineProfile::Tor.core(), Some(CoreKind::SingBox));
+        assert_eq!(EngineProfile::Mieru.core(), Some(CoreKind::Mihomo));
+        assert_eq!(EngineProfile::AmneziaWg.core(), None);
+        assert_eq!(EngineProfile::Automatic.core(), None);
     }
 
     #[test]

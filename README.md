@@ -1,6 +1,12 @@
 # VC — VPNClient
 
-<img src="assets/logo.png" width="96" alt="Логотип VC">
+<p align="center">
+  <img src="assets/banner.jpg" width="960" alt="VC — VPNClient">
+</p>
+
+<p align="center">
+  <img src="assets/logo_128.png" width="96" alt="Квадратная иконка VC">
+</p>
 
 VPN-клиент для Windows 10 и 11 (64-бит), написанный на Rust. Подключение выполняют [Xray-core](https://github.com/XTLS/Xray-core), [sing-box](https://github.com/SagerNet/sing-box), [mihomo](https://github.com/MetaCubeX/mihomo) или отдельная официальная служба AmneziaWG. VC самостоятельно проверяет совместимость сервера с движком и подготавливает его конфигурацию.
 
