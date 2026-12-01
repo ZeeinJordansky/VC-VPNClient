@@ -184,6 +184,7 @@ fn safe_tunnel_name(value: &str) -> String {
     if filtered.is_empty() { crate::model::new_id() } else { filtered }
 }
 
+#[cfg(windows)]
 fn restrict_directory(directory: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let output = Command::new("icacls.exe")
@@ -204,6 +205,12 @@ fn restrict_directory(directory: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
+fn restrict_directory(_directory: &Path) -> Result<(), String> {
+    Err("AmneziaWG доступен только в Windows.".into())
+}
+
+#[cfg(windows)]
 fn run_sc(args: &[&str]) -> Result<Output, String> {
     use std::os::windows::process::CommandExt;
     Command::new("sc.exe")
@@ -211,6 +218,11 @@ fn run_sc(args: &[&str]) -> Result<Output, String> {
         .creation_flags(0x0800_0000)
         .output()
         .map_err(|error| format!("Не удалось запустить диспетчер служб Windows: {error}"))
+}
+
+#[cfg(not(windows))]
+fn run_sc(_args: &[&str]) -> Result<Output, String> {
+    Err("AmneziaWG доступен только в Windows.".into())
 }
 
 fn output_text(output: &Output) -> String {
