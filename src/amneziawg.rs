@@ -103,8 +103,6 @@ impl AwgProcess {
                 config_path,
                 started_at: Instant::now(),
                 stopped: false,
-            next_check: Instant::now() + Duration::from_secs(2),
-            check_rx: None,
                 next_check: Instant::now() + Duration::from_secs(2),
                 check_rx: None,
             };
@@ -118,6 +116,8 @@ impl AwgProcess {
             config_path,
             started_at: Instant::now(),
             stopped: false,
+            next_check: Instant::now() + Duration::from_secs(2),
+            check_rx: None,
         })
     }
 
