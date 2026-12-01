@@ -183,6 +183,7 @@ impl Server {
         self.protocol.is_udp_based()
             || matches!(self.transport.network.as_str(), "quic" | "kcp")
             || (self.protocol == Protocol::Naive && self.opts.quic)
+            || (self.protocol == Protocol::Mieru && self.opts.mieru_transport.eq_ignore_ascii_case("UDP"))
             || self.opts.plugin_opts.split(';').any(|kv| kv.trim() == "mode=quic")
     }
 
