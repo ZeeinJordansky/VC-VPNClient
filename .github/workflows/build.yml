@@ -67,6 +67,7 @@ jobs:
 
       - name: Build release
         run: cargo build --locked --release
+        # release-v0.4.3 запускает тот же Windows build с последующей публикацией v0.4.3.
 
       - name: Build AmneziaWG Windows service host
         shell: pwsh
