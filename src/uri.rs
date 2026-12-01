@@ -337,7 +337,7 @@ fn validate(s: &mut Server) -> Result<(), String> {
     if s.port == 0 {
         return Err("Не указан порт".into());
     }
-    let secret_optional = matches!(s.protocol, Protocol::Socks | Protocol::Hysteria | Protocol::Tor);
+    let secret_optional = matches!(s.protocol, Protocol::Socks | Protocol::Hysteria | Protocol::Tor | Protocol::Ssh);
     if s.secret.is_empty() && !secret_optional {
         return Err("Нет ключа/пароля пользователя".into());
     }
@@ -1132,6 +1132,7 @@ fn parse_ssh(link: &str) -> Result<Server, String> {
     let (port, _) = l.ports(Some(22))?;
     let (username, password) = l.user_pass();
     let username = if username.is_empty() { l.get("user") } else { username };
+    let password = if password.is_empty() { l.get("password") } else { password };
     let private_key = l.get_any(&["privatekey", "private_key"]);
     let private_key_path = l.get_any(&["privatekeypath", "private_key_path"]);
     if password.is_empty() && private_key.is_empty() && private_key_path.is_empty() {
@@ -1165,6 +1166,9 @@ fn parse_tor(link: &str) -> Result<Server, String> {
         return Err("Tor поддерживает transport=snowflake, transport=meek или обычную сеть".into());
     }
     let bridge = l.get("bridge");
+    if !transport.is_empty() && bridge.is_empty() {
+        return Err("Для Tor Snowflake или Meek укажите bridge-строку из Tor Project.".into());
+    }
     if !bridge.is_empty() && transport.is_empty() {
         return Err("Bridge можно использовать только вместе со Snowflake или Meek".into());
     }
@@ -1473,11 +1477,16 @@ mod tests {
         assert_eq!(ssh.protocol, Protocol::Ssh);
         assert_eq!(ssh.opts.username, "alice");
         assert_eq!(ssh.secret, "pw");
+        let ssh_key = parse_link("ssh://alice@ssh.example.com:22?privatekey=ZmFrZS1rZXk%3D#ssh-key").unwrap();
+        assert_eq!(ssh_key.opts.username, "alice");
+        assert_eq!(ssh_key.opts.ssh_private_key, "fake-key");
+        assert!(parse_link("ssh://alice@ssh.example.com:22").is_err());
 
         let tor = parse_link("tor://127.0.0.1:9050?transport=snowflake&bridge=snowflake%20192.0.2.3%3A80%20fingerprint#tor").unwrap();
         assert_eq!(tor.protocol, Protocol::Tor);
         assert_eq!(tor.opts.tor_transport, "snowflake");
         assert!(tor.opts.tor_bridge.starts_with("snowflake "));
+        assert!(parse_link("tor://127.0.0.1:9050?transport=meek").is_err());
     }
 
     #[test]
