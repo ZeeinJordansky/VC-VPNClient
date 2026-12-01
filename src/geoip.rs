@@ -4,6 +4,7 @@
 //! запрос — адрес провайдера пользователя. Используются публичные сервисы без
 //! ключей; при отказе одного пробуется следующий. Только https.
 
+use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
@@ -124,6 +125,27 @@ pub fn lookup_server(address: &str) -> Result<(String, String), String> {
         }
     }
     Err(last_error)
+}
+
+/// Загружает настоящий PNG-флаг страны по коду ISO 3166-1 alpha-2.
+pub fn download_country_flag(country_code: &str) -> Result<Vec<u8>, String> {
+    if country_code.len() != 2 || !country_code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Err("Некорректный код страны".into());
+    }
+    let code = country_code.to_ascii_lowercase();
+    let url = format!("https://flagcdn.com/w40/{code}.png");
+    let agent = crate::net::agent(Duration::from_secs(8), None)?;
+    let mut response = agent.get(&url)
+        .header("Accept", "image/png")
+        .call()
+        .map_err(|error| crate::net::describe_error(&error))?;
+    let mut reader = response.body_mut().with_config().limit(64 * 1024).reader();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() < 32 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Сервис флагов вернул некорректное изображение".into());
+    }
+    Ok(bytes)
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
