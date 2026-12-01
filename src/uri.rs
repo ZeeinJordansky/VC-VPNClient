@@ -185,9 +185,14 @@ pub fn parse_wireguard_config(text: &str) -> Result<Vec<Server>, String> {
     let private_key = interface.get("privatekey")
         .filter(|value| !value.trim().is_empty())
         .ok_or("В [Interface] не указан PrivateKey")?;
-    let is_amnezia = ["jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5"]
-        .iter()
-        .any(|key| interface.contains_key(*key));
+    let is_amnezia = [
+        "jc", "jmin", "jmax", "s1", "s2", "s3", "s4",
+        "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5",
+        "j1", "j2", "j3", "itime", "headerprotectionkey",
+        "contentpaddingaddition", "rekeyaftertime", "rekeytimeout",
+        "rejectaftertime", "keepalivetimeout", "maxhandshakeattempts",
+        "randomtrailers", "disablecookies",
+    ].iter().any(|key| interface.contains_key(*key));
 
     let addresses: Vec<String> = interface.get("address").map(String::as_str).unwrap_or("")
         .split(',')
@@ -1078,7 +1083,15 @@ fn parse_shadowtls(link: &str) -> Result<Server, String> {
 /// mieru://username:password@host:port?transport=TCP&multiplexing=MULTIPLEXING_LOW#name
 fn parse_mieru(link: &str) -> Result<Server, String> {
     let l = RawLink::parse(link)?;
-    let (port, port_spec) = l.ports(Some(2999))?;
+    let (port, authority_port_spec) = l.ports(Some(2999))?;
+    let port_spec = l.get_any(&["port-range", "portrange"]);
+    let port_spec = if port_spec.is_empty() { authority_port_spec } else { port_spec };
+    if !port_spec.is_empty() {
+        validate_port_spec(&port_spec)?;
+        if port_spec.contains(',') {
+            return Err("Mieru поддерживает один диапазон портов, например 3000-3010".into());
+        }
+    }
     let (username, password) = l.user_pass();
     let transport = l.get_any(&["transport", "network"]).to_ascii_uppercase();
     let transport = if transport.is_empty() { "TCP".to_string() } else { transport };
@@ -1439,6 +1452,44 @@ mod tests {
         assert_eq!(parse_link(&format!("vless://{UUID}@a.com:443?type=http&security=tls")).unwrap().transport.network, "h2");
         assert_eq!(parse_link(&format!("vless://{UUID}@a.com:443?type=quic&security=tls")).unwrap().transport.network, "quic");
         assert!(parse_link(&format!("vless://{UUID}@a.com:443?type=bogus")).is_err());
+    }
+
+    #[test]
+    fn parses_shadowtls_mieru_ssh_and_tor_links() {
+        let shadowtls = parse_link("shadowtls://secret@st.example.com:443?sni=www.example.com#st").unwrap();
+        assert_eq!(shadowtls.protocol, Protocol::ShadowTls);
+        assert_eq!(shadowtls.secret, "secret");
+        assert_eq!(shadowtls.transport.sni, "www.example.com");
+
+        let mieru = parse_link("mieru://alice:pw@mieru.example.com:2999?port-range=3000-3010&transport=UDP&multiplexing=MULTIPLEXING_HIGH#mi").unwrap();
+        assert_eq!(mieru.protocol, Protocol::Mieru);
+        assert_eq!(mieru.opts.username, "alice");
+        assert_eq!(mieru.secret, "pw");
+        assert_eq!(mieru.opts.mieru_port_range, "3000-3010");
+        assert!(mieru.is_udp_based());
+
+        let ssh = parse_link("ssh://alice:pw@ssh.example.com:22#ssh").unwrap();
+        assert_eq!(ssh.protocol, Protocol::Ssh);
+        assert_eq!(ssh.opts.username, "alice");
+        assert_eq!(ssh.secret, "pw");
+
+        let tor = parse_link("tor://127.0.0.1:9050?transport=snowflake&bridge=snowflake%20192.0.2.3%3A80%20fingerprint#tor").unwrap();
+        assert_eq!(tor.protocol, Protocol::Tor);
+        assert_eq!(tor.opts.tor_transport, "snowflake");
+        assert!(tor.opts.tor_bridge.starts_with("snowflake "));
+    }
+
+    #[test]
+    fn imports_amneziawg_conf_without_treating_it_as_wireguard() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let config = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\nJc = 4\nJmin = 40\nJmax = 80\nS1 = 64\n\n[Peer]\nPublicKey = {key}\nEndpoint = awg.example.com:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n"
+        );
+        let batch = import_text(&config);
+        assert_eq!(batch.servers.len(), 1, "{:?}", batch.errors);
+        assert_eq!(batch.servers[0].protocol, Protocol::AmneziaWg);
+        assert_eq!(batch.servers[0].opts.awg_config, config);
+        assert!(batch.servers[0].is_udp_based());
     }
 
     #[test]
