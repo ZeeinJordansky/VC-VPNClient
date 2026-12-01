@@ -57,10 +57,6 @@ pub const LIGHT: Palette = Palette {
     danger_soft: Color32::from_rgb(0xFB, 0xE4, 0xE4),
 };
 
-pub fn palette(theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) -> Palette {
-    palette_with_background(theme, accent, custom_accent, None)
-}
-
 pub fn palette_with_background(
     theme: Theme,
     accent: AccentColor,
@@ -148,10 +144,6 @@ fn blend(a: Color32, b: Color32, amount: f32) -> Color32 {
 fn accent_text_color(color: Color32) -> Color32 {
     let luminance = (u32::from(color.r()) * 299 + u32::from(color.g()) * 587 + u32::from(color.b()) * 114) / 1000;
     if luminance > 150 { Color32::from_rgb(0x15, 0x1C, 0x20) } else { Color32::WHITE }
-}
-
-pub fn apply(ctx: &egui::Context, theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) {
-    apply_with_background(ctx, theme, accent, custom_accent, None);
 }
 
 pub fn apply_with_background(
