@@ -76,6 +76,10 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           $env:CGO_ENABLED = "0"
+          Push-Location tools/awg-helper
+          go mod download
+          if ($LASTEXITCODE -ne 0) { throw "Не удалось загрузить зависимости AmneziaWG" }
+          Pop-Location
           go build -C tools/awg-helper -trimpath -ldflags="-s -w" -o (Join-Path $target "awg-helper.exe") .
           Copy-Item xray/wintun.dll (Join-Path $target "wintun.dll")
 
