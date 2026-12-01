@@ -3,6 +3,7 @@
 //! Интерфейс (egui) живёт в `src/main.rs` и модулях `src/gui/`; всё, что можно
 //! проверить автоматически, вынесено сюда и покрыто модульными тестами.
 
+pub mod amneziawg;
 pub mod connect;
 pub mod core_install;
 pub mod core_process;
