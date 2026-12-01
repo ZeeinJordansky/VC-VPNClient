@@ -96,6 +96,12 @@ mod imp {
         fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn GetActiveWindow() -> Hwnd;
+        fn EnumWindows(callback: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>, parameter: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn SetWindowPos(hwnd: Hwnd, insert_after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
         fn CreatePopupMenu() -> Menu;
         fn AppendMenuW(menu: Menu, flags: u32, item: usize, text: *const u16) -> i32;
         fn TrackPopupMenu(menu: Menu, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Hwnd, rect: *const Rect) -> u32;
@@ -107,6 +113,7 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(module_name: *const u16) -> Hwnd;
+        fn GetCurrentProcessId() -> u32;
     }
 
     #[link(name = "shell32")]
@@ -120,6 +127,15 @@ mod imp {
     }
 
     const WM_CLOSE: u32 = 0x0010;
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_BORDER: isize = 0x0080_0000;
+    const WS_DLGFRAME: isize = 0x0040_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
     const WM_DESTROY: u32 = 0x0002;
     const WM_APP: u32 = 0x8000;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -139,6 +155,7 @@ mod imp {
     const SW_RESTORE: i32 = 9;
     const IDI_APPLICATION: usize = 32512;
     const DWM_ATTRIBUTE_BORDER_COLOR: u32 = 34;
+    const DWM_ATTRIBUTE_CAPTION_COLOR: u32 = 35;
     const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
     static TRAY_MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -338,23 +355,65 @@ mod imp {
         TRAY_EXIT_REQUESTED.load(Ordering::Acquire)
     }
 
-    /// Отключает системную цветную границу DWM у безрамочного окна Windows.
-    pub fn apply_custom_window_border() {
-        let hwnd = unsafe { GetActiveWindow() };
-        if hwnd.is_null() {
-            return;
+    struct ProcessWindowSearch {
+        process_id: u32,
+        handles: Vec<Hwnd>,
+    }
+
+    unsafe extern "system" fn collect_process_windows(hwnd: Hwnd, parameter: isize) -> i32 {
+        let search = unsafe { &mut *(parameter as *mut ProcessWindowSearch) };
+        let mut process_id = 0_u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut process_id); }
+        if process_id == search.process_id && unsafe { GetWindowTextLengthW(hwnd) } > 0 {
+            search.handles.push(hwnd);
         }
-        let color = DWM_COLOR_NONE;
-        let result = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWM_ATTRIBUTE_BORDER_COLOR,
-                &color as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            )
+        1
+    }
+
+    fn current_process_windows() -> Vec<Hwnd> {
+        let mut search = ProcessWindowSearch {
+            process_id: unsafe { GetCurrentProcessId() },
+            handles: Vec::new(),
         };
-        if result < 0 {
-            log::trace!("Windows не поддерживает отключение цвета рамки DWM: {result}");
+        unsafe {
+            EnumWindows(
+                Some(collect_process_windows),
+                &mut search as *mut ProcessWindowSearch as isize,
+            );
+        }
+        search.handles
+    }
+
+    /// Убирает системные стили рамки и цветовой акцент DWM у всех окон VC.
+    /// GetActiveWindow здесь не подходит: egui может рисовать не в активном HWND.
+    pub fn apply_custom_window_border() {
+        for hwnd in current_process_windows() {
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let clean_style = style & !(WS_CAPTION | WS_BORDER | WS_DLGFRAME);
+                if clean_style != style {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                let color = DWM_COLOR_NONE;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWM_ATTRIBUTE_BORDER_COLOR,
+                    &color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWM_ATTRIBUTE_CAPTION_COLOR,
+                    &color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
         }
     }
 
