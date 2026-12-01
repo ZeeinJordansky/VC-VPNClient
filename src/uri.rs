@@ -1,6 +1,7 @@
 //! Разбор ссылок-приглашений: vless://, vmess://, trojan://, ss:// (с плагинами
 //! SIP003), hysteria2:// (hy2://), hysteria://, tuic://, wireguard:// (wg://),
-//! anytls://, naive+https:// (naive+quic://), socks:// (socks5://), ssr://.
+//! anytls://, naive+https:// (naive+quic://), socks:// (socks5://), ssr://,
+//! shadowtls://, mieru://, ssh:// и tor://.
 //!
 //! Ввод недоверенный (буфер обмена, подписки), поэтому длина ограничена,
 //! а все ошибки возвращаются понятным текстом, а не паникой.
@@ -184,6 +185,10 @@ pub fn parse_wireguard_config(text: &str) -> Result<Vec<Server>, String> {
     let private_key = interface.get("privatekey")
         .filter(|value| !value.trim().is_empty())
         .ok_or("В [Interface] не указан PrivateKey")?;
+    let is_amnezia = ["jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5"]
+        .iter()
+        .any(|key| interface.contains_key(*key));
+
     let addresses: Vec<String> = interface.get("address").map(String::as_str).unwrap_or("")
         .split(',')
         .map(str::trim)
@@ -203,6 +208,9 @@ pub fn parse_wireguard_config(text: &str) -> Result<Vec<Server>, String> {
     }
 
     let mut servers = Vec::new();
+    if is_amnezia && peers.len() != 1 {
+        return Err("В текущей версии AmneziaWG один .conf должен содержать одну секцию [Peer]. Разделите конфигурации по файлам.".into());
+    }
     for (index, peer) in peers.iter().enumerate() {
         let public_key = peer.get("publickey")
             .filter(|value| !value.trim().is_empty())
@@ -233,7 +241,12 @@ pub fn parse_wireguard_config(text: &str) -> Result<Vec<Server>, String> {
         let private_key: String = url::form_urlencoded::byte_serialize(private_key.as_bytes()).collect();
         let name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
         let link = format!("wireguard://{private_key}@{endpoint}?{}#{name}", query.finish());
-        servers.push(parse_link(&link)?);
+        let mut server = parse_link(&link)?;
+        if is_amnezia {
+            server.protocol = Protocol::AmneziaWg;
+            server.opts.awg_config = text.to_string();
+        }
+        servers.push(server);
     }
 
     if servers.is_empty() {
@@ -293,6 +306,10 @@ pub fn parse_link(link: &str) -> Result<Server, String> {
         "naive+https" | "naive+quic" => parse_naive(link)?,
         "socks" | "socks5" => parse_socks(link)?,
         "ssr" => parse_ssr(link)?,
+        "shadowtls" => parse_shadowtls(link)?,
+        "mieru" => parse_mieru(link)?,
+        "ssh" => parse_ssh(link)?,
+        "tor" => parse_tor(link)?,
         _ => return Err(format!("Неизвестная схема {scheme}")),
     };
     validate(&mut server)?;
@@ -314,22 +331,52 @@ fn validate(s: &mut Server) -> Result<(), String> {
     if s.port == 0 {
         return Err("Не указан порт".into());
     }
-    let secret_optional = matches!(s.protocol, Protocol::Socks | Protocol::Hysteria);
+    let secret_optional = matches!(s.protocol, Protocol::Socks | Protocol::Hysteria | Protocol::Tor);
     if s.secret.is_empty() && !secret_optional {
         return Err("Нет ключа/пароля пользователя".into());
     }
-    if s.protocol == Protocol::WireGuard {
-        if s.opts.peer_public_key.is_empty() {
+    if matches!(s.protocol, Protocol::WireGuard | Protocol::AmneziaWg) {
+        if s.protocol == Protocol::AmneziaWg && s.opts.awg_config.trim().is_empty() {
+            return Err("Для AmneziaWG нужен полный конфигурационный файл .conf".into());
+        }
+        if s.opts.peer_public_key.is_empty() && s.protocol == Protocol::WireGuard {
             return Err("Для WireGuard нужен публичный ключ сервера (publickey)".into());
         }
-        if s.opts.local_address.is_empty() {
+        if s.opts.local_address.is_empty() && s.protocol == Protocol::WireGuard {
             return Err("Для WireGuard нужен адрес интерфейса (address)".into());
         }
-        for key in [&s.secret, &s.opts.peer_public_key] {
-            if decode_base64_lenient(key).map(|k| k.len()) != Some(32) {
-                return Err("Некорректный ключ WireGuard".into());
+        if s.protocol == Protocol::WireGuard {
+            for key in [&s.secret, &s.opts.peer_public_key] {
+                if decode_base64_lenient(key).map(|k| k.len()) != Some(32) {
+                    return Err("Некорректный ключ WireGuard".into());
+                }
             }
         }
+    }
+    if s.protocol == Protocol::Mieru {
+        if s.opts.username.trim().is_empty() || s.secret.is_empty() {
+            return Err("Для Mieru нужны имя пользователя и пароль".into());
+        }
+        if !matches!(s.opts.mieru_transport.to_ascii_uppercase().as_str(), "TCP" | "UDP") {
+            return Err("Mieru поддерживает транспорт TCP или UDP".into());
+        }
+        if !s.opts.mieru_port_range.is_empty() {
+            validate_port_spec(&s.opts.mieru_port_range)?;
+            if s.opts.mieru_port_range.contains(',') {
+                return Err("Mieru поддерживает один диапазон портов, например 3000-3010".into());
+            }
+        }
+    }
+    if s.protocol == Protocol::Ssh {
+        if s.opts.username.trim().is_empty() {
+            return Err("Для SSH-туннеля нужно имя пользователя".into());
+        }
+        if s.secret.is_empty() && s.opts.ssh_private_key.is_empty() && s.opts.ssh_private_key_path.is_empty() {
+            return Err("Для SSH укажите пароль или приватный ключ".into());
+        }
+    }
+    if s.protocol == Protocol::AmneziaWg && s.opts.awg_config.len() > 256 * 1024 {
+        return Err("Файл AmneziaWG слишком большой".into());
     }
     let t = &mut s.transport;
     if !matches!(s.protocol, Protocol::Vless | Protocol::Vmess | Protocol::Trojan) {
@@ -1004,6 +1051,116 @@ fn parse_socks(link: &str) -> Result<Server, String> {
         secret: pass,
         transport: Transport { security: "none".into(), ..Default::default() },
         opts: ProtoOpts { username: user, ..Default::default() },
+        ..Default::default()
+    })
+}
+
+/// shadowtls://password@host:port?sni=example.com#name
+fn parse_shadowtls(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(443))?;
+    let mut transport = tls_transport(&l, &["sni", "peer"]);
+    if transport.sni.is_empty() {
+        return Err("Для ShadowTLS v3 нужно имя TLS-сервера в параметре sni".into());
+    }
+    transport.security = "tls".into();
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::ShadowTls,
+        address: l.host.clone(),
+        port,
+        secret: l.user(),
+        transport,
+        ..Default::default()
+    })
+}
+
+/// mieru://username:password@host:port?transport=TCP&multiplexing=MULTIPLEXING_LOW#name
+fn parse_mieru(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, port_spec) = l.ports(Some(2999))?;
+    let (username, password) = l.user_pass();
+    let transport = l.get_any(&["transport", "network"]).to_ascii_uppercase();
+    let transport = if transport.is_empty() { "TCP".to_string() } else { transport };
+    let multiplexing = l.get("multiplexing").to_ascii_uppercase();
+    let multiplexing = if multiplexing.is_empty() { "MULTIPLEXING_LOW".to_string() } else { multiplexing };
+    if !matches!(multiplexing.as_str(), "MULTIPLEXING_OFF" | "MULTIPLEXING_LOW" | "MULTIPLEXING_MIDDLE" | "MULTIPLEXING_HIGH") {
+        return Err("Некорректный режим Mieru multiplexing".into());
+    }
+    let handshake = l.get_any(&["handshake-mode", "handshake_mode"]).to_ascii_uppercase();
+    let handshake = if handshake.is_empty() { "HANDSHAKE_STANDARD".to_string() } else { handshake };
+    if !matches!(handshake.as_str(), "HANDSHAKE_STANDARD" | "HANDSHAKE_NO_WAIT") {
+        return Err("Некорректный handshake-mode Mieru".into());
+    }
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Mieru,
+        address: l.host.clone(),
+        port,
+        secret: password,
+        transport: Transport { security: "none".into(), ..Default::default() },
+        opts: ProtoOpts {
+            username,
+            mieru_transport: transport,
+            mieru_port_range: port_spec,
+            mieru_multiplexing: multiplexing,
+            mieru_handshake_mode: handshake,
+            mieru_traffic_pattern: l.get("traffic-pattern"),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// ssh://username:password@host:22?privatekey=...&passphrase=...#name
+fn parse_ssh(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(22))?;
+    let (username, password) = l.user_pass();
+    let username = if username.is_empty() { l.get("user") } else { username };
+    let private_key = l.get_any(&["privatekey", "private_key"]);
+    let private_key_path = l.get_any(&["privatekeypath", "private_key_path"]);
+    if password.is_empty() && private_key.is_empty() && private_key_path.is_empty() {
+        return Err("Для SSH укажите пароль, privatekey или privatekeypath".into());
+    }
+    Ok(Server {
+        name: l.name.clone(),
+        protocol: Protocol::Ssh,
+        address: l.host.clone(),
+        port,
+        secret: password,
+        transport: Transport { security: "none".into(), ..Default::default() },
+        opts: ProtoOpts {
+            username,
+            ssh_private_key: private_key,
+            ssh_private_key_path: private_key_path,
+            ssh_private_key_passphrase: l.get_any(&["passphrase", "private_key_passphrase"]),
+            ssh_host_key: l.get("hostkey"),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// tor://tor:9050?transport=snowflake&bridge=...#name
+fn parse_tor(link: &str) -> Result<Server, String> {
+    let l = RawLink::parse(link)?;
+    let (port, _) = l.ports(Some(9050))?;
+    let transport = l.get("transport").to_ascii_lowercase();
+    if !matches!(transport.as_str(), "" | "snowflake" | "meek") {
+        return Err("Tor поддерживает transport=snowflake, transport=meek или обычную сеть".into());
+    }
+    let bridge = l.get("bridge");
+    if !bridge.is_empty() && transport.is_empty() {
+        return Err("Bridge можно использовать только вместе со Snowflake или Meek".into());
+    }
+    Ok(Server {
+        name: if l.name.is_empty() { "Tor".into() } else { l.name.clone() },
+        protocol: Protocol::Tor,
+        address: if l.host.is_empty() { "127.0.0.1".into() } else { l.host.clone() },
+        port,
+        transport: Transport { security: "none".into(), mode: transport.clone(), ..Default::default() },
+        opts: ProtoOpts { tor_transport: transport, tor_bridge: bridge, ..Default::default() },
         ..Default::default()
     })
 }
