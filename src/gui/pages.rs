@@ -4,7 +4,7 @@ use super::app::{AppUpdate, Conn, Dialog, LogKind, Page, PingState, ToastKind, V
 use super::netmap;
 use super::theme::{self, Palette, strong};
 use super::widgets::{self, Icon, PowerState};
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
 use vc::cores::Choice;
 use vc::model::{CloseBehavior, CoreKind, LOG_LEVELS, PingMode, Theme, VpnMode};
 
