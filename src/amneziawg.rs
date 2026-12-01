@@ -3,6 +3,7 @@
 use crate::model::Server;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const SERVICE_PREFIX: &str = "AmneziaWGTunnel$";
@@ -12,6 +13,8 @@ pub struct AwgProcess {
     config_path: PathBuf,
     started_at: Instant,
     stopped: bool,
+    next_check: Instant,
+    check_rx: Option<Receiver<Result<ServiceState, String>>>,
 }
 
 impl AwgProcess {
@@ -100,6 +103,10 @@ impl AwgProcess {
                 config_path,
                 started_at: Instant::now(),
                 stopped: false,
+            next_check: Instant::now() + Duration::from_secs(2),
+            check_rx: None,
+                next_check: Instant::now() + Duration::from_secs(2),
+                check_rx: None,
             };
             session.stop();
             return Err("Подключение отменено.".into());
@@ -118,16 +125,48 @@ impl AwgProcess {
         self.started_at.elapsed().as_secs()
     }
 
-    pub fn check(&self) -> Option<String> {
+    /// Проверка состояния службы выполняется в рабочем потоке, не блокируя UI.
+    pub fn check(&mut self) -> Option<String> {
         if self.stopped {
             return Some("Служба AmneziaWG остановлена".into());
         }
-        match query_state(&self.service_name) {
-            Ok(ServiceState::Running) => None,
-            Ok(ServiceState::Stopped) => Some("Служба AmneziaWG неожиданно остановилась".into()),
-            Ok(ServiceState::Pending) => None,
-            Err(error) => Some(format!("Не удалось проверить службу AmneziaWG: {error}")),
+
+        if let Some(receiver) = &self.check_rx {
+            match receiver.try_recv() {
+                Ok(Ok(ServiceState::Running | ServiceState::Pending)) => {
+                    self.check_rx = None;
+                }
+                Ok(Ok(ServiceState::Stopped)) => {
+                    self.check_rx = None;
+                    return Some("Служба AmneziaWG неожиданно остановилась".into());
+                }
+                Ok(Err(error)) => {
+                    self.check_rx = None;
+                    return Some(format!("Не удалось проверить службу AmneziaWG: {error}"));
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => self.check_rx = None,
+            }
         }
+
+        if self.check_rx.is_none() && Instant::now() >= self.next_check {
+            self.next_check = Instant::now() + Duration::from_secs(2);
+            let service_name = self.service_name.clone();
+            let (sender, receiver) = mpsc::channel();
+            self.check_rx = Some(receiver);
+            if let Err(error) = std::thread::Builder::new()
+                .name("vc-awg-check".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let _ = sender.send(query_state(&service_name));
+                })
+            {
+                self.check_rx = None;
+                log::warn!("Не удалось запустить фоновую проверку службы AmneziaWG: {error}");
+            }
+        }
+
+        None
     }
 
     pub fn stop(&mut self) {
