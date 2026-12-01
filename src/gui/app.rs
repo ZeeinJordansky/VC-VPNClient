@@ -820,6 +820,7 @@ impl VcApp {
         }
         // Обновлять работающее ядро нельзя (файл занят); другое — можно.
         if let Conn::Connected(s) = &self.conn
+            && !s.external_engine
             && s.core == kind
         {
             self.toast("Отключите VPN перед обновлением этого ядра", ToastKind::Error);
