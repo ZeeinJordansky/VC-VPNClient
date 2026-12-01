@@ -58,6 +58,15 @@ pub const LIGHT: Palette = Palette {
 };
 
 pub fn palette(theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) -> Palette {
+    palette_with_background(theme, accent, custom_accent, None)
+}
+
+pub fn palette_with_background(
+    theme: Theme,
+    accent: AccentColor,
+    custom_accent: [u8; 3],
+    custom_background: Option<[u8; 3]>,
+) -> Palette {
     let mut palette = match theme {
         Theme::Dark => DARK,
         Theme::Light => LIGHT,
@@ -116,7 +125,24 @@ pub fn palette(theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) -> Pal
         };
         palette.on_accent = if accent == AccentColor::Custom { accent_text_color(palette.accent) } else { Color32::WHITE };
     }
+    if let Some(rgb) = custom_background {
+        let background = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        palette.bg = background;
+        palette.sidebar = blend(palette.sidebar, background, 0.58);
+        palette.surface = blend(palette.surface, background, 0.22);
+        palette.surface_hover = blend(palette.surface_hover, background, 0.14);
+    }
     palette
+}
+
+fn blend(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let inverse = 1.0 - amount;
+    Color32::from_rgb(
+        (f32::from(a.r()) * inverse + f32::from(b.r()) * amount).round() as u8,
+        (f32::from(a.g()) * inverse + f32::from(b.g()) * amount).round() as u8,
+        (f32::from(a.b()) * inverse + f32::from(b.b()) * amount).round() as u8,
+    )
 }
 
 fn accent_text_color(color: Color32) -> Color32 {
@@ -125,7 +151,17 @@ fn accent_text_color(color: Color32) -> Color32 {
 }
 
 pub fn apply(ctx: &egui::Context, theme: Theme, accent: AccentColor, custom_accent: [u8; 3]) {
-    let p = palette(theme, accent, custom_accent);
+    apply_with_background(ctx, theme, accent, custom_accent, None);
+}
+
+pub fn apply_with_background(
+    ctx: &egui::Context,
+    theme: Theme,
+    accent: AccentColor,
+    custom_accent: [u8; 3],
+    custom_background: Option<[u8; 3]>,
+) {
+    let p = palette_with_background(theme, accent, custom_accent, custom_background);
     let mut v = if theme == Theme::Dark { Visuals::dark() } else { Visuals::light() };
     let r = CornerRadius::same(6);
     v.override_text_color = Some(p.text);
@@ -206,7 +242,6 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     };
     add("segoe", "segoeui.ttf", FontFamily::Proportional);
-    add("emoji", "seguiemj.ttf", FontFamily::Name("emoji".into()));
     add("consolas", "consola.ttf", FontFamily::Monospace);
     // Отдельное семейство для заголовков — полужирный Segoe UI, если доступен.
     if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisb.ttf")) {
