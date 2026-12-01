@@ -250,6 +250,7 @@ pub fn parse_wireguard_config(text: &str) -> Result<Vec<Server>, String> {
         if is_amnezia {
             server.protocol = Protocol::AmneziaWg;
             server.opts.awg_config = text.to_string();
+            server.share_link = text.to_string();
         }
         servers.push(server);
     }
