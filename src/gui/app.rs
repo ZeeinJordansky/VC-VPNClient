@@ -44,7 +44,7 @@ pub enum PingState {
 pub enum Event {
     Ping(String, Result<u32, String>),
     ServerCountry(String, Result<(String, String, Option<Vec<u8>>), String>),
-    Connected(Result<Session, String>),
+    Connected(Result<Box<Session>, String>),
     Subscription(String, Result<FetchResult, String>),
     CoreInstalled(CoreKind, Result<String, String>),
     CoreVersion(CoreKind, Option<String>),
@@ -431,7 +431,10 @@ impl VcApp {
         let settings = self.settings.clone();
         let paths = self.paths.clone();
         let n = self.notifier();
-        spawn("vc-connect", move || n.send(Event::Connected(vc::connect::connect(server, settings, paths, &cancel))));
+        spawn("vc-connect", move || {
+            let result = vc::connect::connect(server, settings, paths, &cancel).map(Box::new);
+            n.send(Event::Connected(result));
+        });
     }
 
     pub fn disconnect(&mut self) {
