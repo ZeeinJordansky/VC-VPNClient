@@ -251,7 +251,7 @@ impl Session {
             let status = process.poll_exit()?;
             return Some(process.exit_reason(&self.log_path, status));
         }
-        self.awg.as_ref().and_then(crate::amneziawg::AwgProcess::check)
+        self.awg.as_mut().and_then(crate::amneziawg::AwgProcess::check)
     }
 
     /// Останавливает ядро/службу и возвращает системный прокси. Идемпотентно.
