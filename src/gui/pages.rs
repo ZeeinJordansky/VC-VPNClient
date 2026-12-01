@@ -721,7 +721,14 @@ impl VcApp {
                     None => "вручную",
                 };
                 country_lookups.push(s.id.clone());
-                server_row(ui, p, s, selected, active, source, self.pings.get(&s.id), self.server_countries.get(&s.id), row_h, &mut actions);
+                server_row(
+                    ui, p, s, selected, active, source,
+                    self.pings.get(&s.id),
+                    self.server_countries.get(&s.id),
+                    self.server_flags.get(&s.id),
+                    row_h,
+                    &mut actions,
+                );
             }
         });
         for id in country_lookups {
@@ -1211,7 +1218,10 @@ impl VcApp {
                 let mut t = self.settings.theme;
                 if widgets::segmented(ui, p, &mut t, &[(Theme::Dark, "Тёмная"), (Theme::Light, "Светлая")], true) {
                     self.settings.theme = t;
-                    theme::apply(ui.ctx(), t, self.settings.accent_color, self.settings.custom_accent_color);
+                    theme::apply_with_background(
+                        ui.ctx(), t, self.settings.accent_color, self.settings.custom_accent_color,
+                        self.settings.use_custom_background.then_some(self.settings.custom_background),
+                    );
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1233,7 +1243,10 @@ impl VcApp {
                                 (vc::model::AccentColor::Custom, "Свой цвет"),
                             ] {
                                 if ui.selectable_value(&mut self.settings.accent_color, value, label).changed() {
-                                    theme::apply(ui.ctx(), self.settings.theme, value, self.settings.custom_accent_color);
+                                    theme::apply_with_background(
+                                            ui.ctx(), self.settings.theme, value, self.settings.custom_accent_color,
+                                            self.settings.use_custom_background.then_some(self.settings.custom_background),
+                                        );
                                 }
                             }
                         });
@@ -1242,7 +1255,10 @@ impl VcApp {
                     ui.horizontal(|ui| {
                         ui.label("Свой цвет");
                         if ui.color_edit_button_srgb(&mut self.settings.custom_accent_color).changed() {
-                            theme::apply(ui.ctx(), self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color);
+                            theme::apply_with_background(
+                                ui.ctx(), self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color,
+                                self.settings.use_custom_background.then_some(self.settings.custom_background),
+                            );
                         }
                         ui.label(RichText::new(format!(
                             "#{:02X}{:02X}{:02X}",
@@ -1252,6 +1268,31 @@ impl VcApp {
                         )).color(p.muted).monospace());
                     });
                 }
+                ui.add_space(8.0);
+                if ui.checkbox(&mut self.settings.use_custom_background, "Свой цвет фона").changed() {
+                    theme::apply_with_background(
+                        ui.ctx(), self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color,
+                        self.settings.use_custom_background.then_some(self.settings.custom_background),
+                    );
+                }
+                if self.settings.use_custom_background {
+                    ui.horizontal(|ui| {
+                        ui.label("Цвет фона");
+                        if ui.color_edit_button_srgb(&mut self.settings.custom_background).changed() {
+                            theme::apply_with_background(
+                                ui.ctx(), self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color,
+                                Some(self.settings.custom_background),
+                            );
+                        }
+                        ui.label(RichText::new(format!(
+                            "#{:02X}{:02X}{:02X}",
+                            self.settings.custom_background[0],
+                            self.settings.custom_background[1],
+                            self.settings.custom_background[2]
+                        )).color(p.muted).monospace());
+                    });
+                }
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Масштаб интерфейса");
                     if ui.add(egui::Slider::new(&mut self.settings.ui_scale_percent, 85..=125).suffix("%")).changed() {
@@ -1847,6 +1888,7 @@ fn server_row(
     source: &str,
     ping: Option<&PingState>,
     country: Option<&(String, String)>,
+    flag_texture: Option<&egui::TextureHandle>,
     h: f32,
     actions: &mut Vec<Action>,
 ) {
@@ -1869,11 +1911,15 @@ fn server_row(
     } else {
         painter.circle_stroke(egui::pos2(cx, main.center().y), 5.0, Stroke::new(1.5, p.border));
     }
-    let flag_rect = egui::Rect::from_min_size(egui::pos2(main.left() + 31.0, main.top() + 8.0), vec2(22.0, 22.0));
-    if let Some((code, country_name)) = country
-        && let Some(flag) = country_flag(code)
-    {
-        painter.text(flag_rect.center(), Align2::CENTER_CENTER, flag, egui::FontId::new(17.0, egui::FontFamily::Name("emoji".into())), p.text);
+    let flag_rect = egui::Rect::from_min_size(egui::pos2(main.left() + 30.0, main.top() + 10.0), vec2(24.0, 16.0));
+    if let (Some((_, country_name)), Some(flag)) = (country, flag_texture) {
+        painter.image(
+            flag.id(),
+            flag_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.rect_stroke(flag_rect, CornerRadius::same(2), Stroke::new(0.6, p.border), egui::StrokeKind::Inside);
         ui.interact(flag_rect, ui.scope_id().with(("country-flag", &s.id)), Sense::hover())
             .on_hover_text(country_name.as_str());
     }
@@ -1924,18 +1970,6 @@ fn server_row(
             ping_label(ui, p, ping);
         });
     });
-}
-
-fn country_flag(code: &str) -> Option<String> {
-    let bytes = code.as_bytes();
-    if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_uppercase) {
-        return None;
-    }
-    let mut flag = String::new();
-    for byte in bytes {
-        flag.push(char::from_u32(0x1F1E6 + u32::from(*byte - b'A'))?);
-    }
-    Some(flag)
 }
 
 /// Обрезает текст с многоточием, чтобы он поместился в одну строку.
