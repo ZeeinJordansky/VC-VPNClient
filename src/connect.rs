@@ -56,6 +56,17 @@ fn resolve_server(server: &Server) -> Result<Option<IpAddr>, String> {
 /// включается, а запущенное ядро сразу останавливается.
 pub fn connect(server: Server, settings: Settings, paths: Paths, cancel: &AtomicBool) -> Result<Session, String> {
     paths.ensure_dirs().map_err(|e| format!("Папка данных недоступна: {e}"))?;
+    if settings.mode == VpnMode::Tun
+        && matches!(
+            server.protocol,
+            crate::model::Protocol::ShadowTls | crate::model::Protocol::Ssh | crate::model::Protocol::Tor
+        )
+    {
+        return Err(format!(
+            "{} использует TCP-транспорт. Выберите режим «Прокси» вместо TUN.",
+            server.protocol.label()
+        ));
+    }
     if server.protocol == crate::model::Protocol::AmneziaWg {
         if settings.mode != VpnMode::Tun {
             return Err("AmneziaWG работает в режиме «Весь трафик» (TUN). Переключите режим в настройках.".into());
