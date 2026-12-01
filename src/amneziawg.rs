@@ -269,14 +269,14 @@ pub fn cleanup_stale() {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|extension| extension == "conf") {
-            if let Some(name) = path.file_stem().and_then(|value| value.to_str()) {
-                let service = format!("{SERVICE_PREFIX}{name}");
-                let _ = run_sc(&["stop", &service]);
-                if wait_for_state(&service, ServiceState::Stopped, Duration::from_secs(5)).is_ok() {
-                    let _ = run_sc(&["delete", &service]);
-                    let _ = std::fs::remove_file(path);
-                }
+        if path.extension().is_some_and(|extension| extension == "conf")
+            && let Some(name) = path.file_stem().and_then(|value| value.to_str())
+        {
+            let service = format!("{SERVICE_PREFIX}{name}");
+            let _ = run_sc(&["stop", &service]);
+            if wait_for_state(&service, ServiceState::Stopped, Duration::from_secs(5)).is_ok() {
+                let _ = run_sc(&["delete", &service]);
+                let _ = std::fs::remove_file(path);
             }
         }
     }
