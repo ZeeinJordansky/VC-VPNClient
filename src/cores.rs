@@ -163,6 +163,7 @@ pub fn support(kind: CoreKind, s: &Server) -> Support {
             Protocol::Shadowsocks if !s.opts.plugin.is_empty() => no(kind, "плагины Shadowsocks"),
             Protocol::Shadowsocks if !XRAY_SS.contains(&s.method.as_str()) => no(kind, format!("шифр {}", s.method)),
             Protocol::Shadowsocks | Protocol::Socks | Protocol::WireGuard => Support::Full,
+            Protocol::AmneziaWg => no(kind, "AmneziaWG — отдельный Windows-служебный движок"),
             Protocol::Hysteria2 if insecure_unpinned => no(kind, "Hysteria2 без проверки сертификата (insecure)"),
             // Проверено на Xray 26.11.9: «PSK must be at least 4 bytes».
             Protocol::Hysteria2 if s.opts.obfs == "salamander" && s.opts.obfs_password.len() < 4 => {
@@ -202,6 +203,7 @@ pub fn support(kind: CoreKind, s: &Server) -> Support {
             }
             Protocol::Naive if s.opts.insecure => no(kind, "NaiveProxy без проверки сертификата (insecure)"),
             Protocol::Ssr => no(kind, "ShadowsocksR"),
+            Protocol::AmneziaWg | Protocol::Mieru => no(kind, "нужен другой движок"),
             _ => Support::Full,
         },
         CoreKind::Mihomo => match s.protocol {
@@ -216,7 +218,8 @@ pub fn support(kind: CoreKind, s: &Server) -> Support {
                 no(kind, format!("шифр {}", s.method))
             }
             Protocol::Shadowsocks if plugin_mode_quic(s) => no(kind, "v2ray-plugin в режиме QUIC"),
-            Protocol::Naive => no(kind, "NaiveProxy"),
+            Protocol::Naive | Protocol::ShadowTls | Protocol::Ssh | Protocol::Tor => no(kind, "не поддерживается Mihomo"),
+            Protocol::AmneziaWg => no(kind, "AmneziaWG — отдельный Windows-служебный движок"),
             _ => Support::Full,
         },
     }
