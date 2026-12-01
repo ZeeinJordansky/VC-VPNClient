@@ -43,7 +43,7 @@ pub enum PingState {
 
 pub enum Event {
     Ping(String, Result<u32, String>),
-    ServerCountry(String, Result<(String, String), String>),
+    ServerCountry(String, Result<(String, String, Option<Vec<u8>>), String>),
     Connected(Result<Session, String>),
     Subscription(String, Result<FetchResult, String>),
     CoreInstalled(CoreKind, Result<String, String>),
@@ -167,6 +167,7 @@ pub struct VcApp {
     pub source_filter: Option<Option<String>>,
     pub sort_by_ping: bool,
     pub server_countries: HashMap<String, (String, String)>,
+    pub server_flags: HashMap<String, egui::TextureHandle>,
     pub auto_select_pending: bool,
     server_country_requested: HashSet<String>,
     pub tray_controller: Option<vc::platform::TrayController>,
@@ -209,7 +210,13 @@ impl VcApp {
         let custom_window_frame = settings.custom_window_frame;
         let ui_scale_percent = settings.ui_scale_percent;
         theme::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, settings.theme, settings.accent_color, settings.custom_accent_color);
+        theme::apply_with_background(
+            &cc.egui_ctx,
+            settings.theme,
+            settings.accent_color,
+            settings.custom_accent_color,
+            settings.use_custom_background.then_some(settings.custom_background),
+        );
         cc.egui_ctx.set_zoom_factor(f32::from(ui_scale_percent) / 100.0);
         let (tx, rx) = channel();
         let notifier = Notifier { tx, ctx: cc.egui_ctx.clone() };
@@ -237,6 +244,7 @@ impl VcApp {
             source_filter: None,
             sort_by_ping: false,
             server_countries: HashMap::new(),
+            server_flags: HashMap::new(),
             auto_select_pending: false,
             server_country_requested: HashSet::new(),
             tray_controller: None,
@@ -313,7 +321,12 @@ impl VcApp {
     }
 
     pub fn palette(&self) -> theme::Palette {
-        theme::palette(self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color)
+        theme::palette_with_background(
+            self.settings.theme,
+            self.settings.accent_color,
+            self.settings.custom_accent_color,
+            self.settings.use_custom_background.then_some(self.settings.custom_background),
+        )
     }
 
     pub fn notifier(&self) -> Notifier {
@@ -564,6 +577,7 @@ impl VcApp {
         }
         self.profiles.servers[idx] = updated;
         self.server_countries.remove(id);
+        self.server_flags.remove(id);
         self.server_country_requested.remove(id);
         self.save_profiles();
         if self.profiles.selected.as_deref() == Some(id) {
@@ -580,6 +594,7 @@ impl VcApp {
         self.profiles.remove_server(id);
         self.pings.remove(id);
         self.server_countries.remove(id);
+        self.server_flags.remove(id);
         self.server_country_requested.remove(id);
         self.save_profiles();
     }
@@ -664,6 +679,7 @@ impl VcApp {
         let profiles = &self.profiles;
         self.pings.retain(|id, _| profiles.server(id).is_some());
         self.server_countries.retain(|id, _| profiles.server(id).is_some());
+        self.server_flags.retain(|id, _| profiles.server(id).is_some());
         self.server_country_requested.retain(|id| profiles.server(id).is_some());
     }
 
@@ -752,7 +768,10 @@ impl VcApp {
         let id = id.to_string();
         let notifier = self.notifier();
         spawn("vc-country", move || {
-            let result = vc::geoip::lookup_server(&address);
+            let result = vc::geoip::lookup_server(&address).map(|(code, name)| {
+                let image = vc::geoip::download_country_flag(&code).ok();
+                (code, name, image)
+            });
             notifier.send(Event::ServerCountry(id, result));
         });
     }
@@ -871,7 +890,13 @@ impl VcApp {
                     self.tun_dns_edit = self.settings.tun_dns.clone();
                     self.profiles = new_paths.load_profiles();
                     self.pings.clear();
-                    super::theme::apply(&self.notifier.ctx, self.settings.theme, self.settings.accent_color, self.settings.custom_accent_color);
+                    super::theme::apply_with_background(
+                        &self.notifier.ctx,
+                        self.settings.theme,
+                        self.settings.accent_color,
+                        self.settings.custom_accent_color,
+                        self.settings.use_custom_background.then_some(self.settings.custom_background),
+                    );
                     self.notifier.ctx.set_zoom_factor(f32::from(self.settings.ui_scale_percent) / 100.0);
                 }
                 log::info!("Папка данных изменена: {}", new_paths.data_dir.display());
@@ -936,7 +961,25 @@ impl VcApp {
                 Event::ServerCountry(id, result) => {
                     if self.profiles.server(&id).is_some() {
                         match result {
-                            Ok(country) => { self.server_countries.insert(id, country); }
+                            Ok((code, name, bytes)) => {
+                                self.server_countries.insert(id.clone(), (code, name));
+                                if let Some(bytes) = bytes {
+                                    match image::load_from_memory(&bytes) {
+                                        Ok(decoded) => {
+                                            let rgba = decoded.to_rgba8();
+                                            let dimensions = [rgba.width() as usize, rgba.height() as usize];
+                                            let image = egui::ColorImage::from_rgba_unmultiplied(dimensions, rgba.as_raw());
+                                            let texture = self.notifier.ctx.load_texture(
+                                                format!("country-flag-{id}"),
+                                                image,
+                                                egui::TextureOptions::LINEAR,
+                                            );
+                                            self.server_flags.insert(id, texture);
+                                        }
+                                        Err(error) => log::debug!("Не удалось декодировать флаг сервера: {error}"),
+                                    }
+                                }
+                            }
                             Err(error) => log::debug!("Не удалось определить страну VPN-сервера: {error}"),
                         }
                     }
