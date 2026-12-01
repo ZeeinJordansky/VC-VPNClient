@@ -1512,9 +1512,52 @@ impl VcApp {
                 ui.end_row();
             }
         });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(RichText::new("Движки дополнительных протоколов").font(strong(13.5)).color(p.text));
+        ui.label(RichText::new("Это не отдельные универсальные ядра: VC выбирает совместимый движок по типу ссылки. Можно быстро переключить основное предпочтение ниже.").size(12.0).color(p.muted));
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("ShadowTLS v3 · SSH · Tor / Snowflake / Meek").color(p.text));
+                ui.label(RichText::new("Выполняются через sing-box; Tor использует Tor Expert Bundle.").size(12.0).color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.settings.core == CoreKind::SingBox {
+                    ui.label(RichText::new("Выбрано").color(p.accent).size(12.0));
+                } else if widgets::small_button(ui, "Выбрать sing-box").clicked() {
+                    self.settings.core = CoreKind::SingBox;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Mieru").color(p.text));
+                ui.label(RichText::new("Работает через mihomo (TCP и UDP).").size(12.0).color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.settings.core == CoreKind::Mihomo {
+                    ui.label(RichText::new("Выбрано").color(p.accent).size(12.0));
+                } else if widgets::small_button(ui, "Выбрать mihomo").clicked() {
+                    self.settings.core = CoreKind::Mihomo;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("AmneziaWG").color(p.text));
+                ui.label(RichText::new("Отдельная официальная Windows-служба; выбирается автоматически для импортированного .conf. Нужны TUN и права администратора.").size(12.0).color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("Отдельный движок").color(p.accent).size(12.0));
+            });
+        });
+
         ui.add_space(6.0);
         ui.label(
-            RichText::new("Ядра скачиваются по кнопке из официальных релизов на GitHub (XTLS/Xray-core — MPL-2.0, SagerNet/sing-box — GPL-3.0, MetaCubeX/mihomo — MIT) с проверкой SHA-256. В состав VC они не входят.")
+            RichText::new("Универсальные ядра скачиваются по кнопке из официальных релизов GitHub с проверкой SHA-256. Специализированные движки поставляются отдельно или используются через совместимое ядро.")
                 .size(12.0)
                 .color(p.muted),
         );
