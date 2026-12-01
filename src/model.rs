@@ -458,6 +458,10 @@ pub struct Settings {
     pub accent_color: AccentColor,
     /// Пользовательский RGB-цвет акцента.
     pub custom_accent_color: [u8; 3],
+    /// Включить собственный цвет фона.
+    pub use_custom_background: bool,
+    /// Пользовательский цвет основного фона RGB.
+    pub custom_background: [u8; 3],
     /// Масштаб интерфейса в процентах.
     pub ui_scale_percent: u8,
     /// Использовать собственную строку заголовка окна с кнопками управления.
@@ -494,6 +498,8 @@ impl Default for Settings {
             web_enabled: false,
             accent_color: AccentColor::Mint,
             custom_accent_color: [0x25, 0xB8, 0x94],
+            use_custom_background: false,
+            custom_background: [0x12, 0x17, 0x1A],
             ui_scale_percent: 100,
             custom_window_frame: true,
             close_behavior: CloseBehavior::Exit,
