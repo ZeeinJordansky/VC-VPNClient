@@ -77,7 +77,7 @@ pub fn import_text(text: &str) -> ImportBatch {
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'));
     if first_content_line.is_some_and(|line| line.eq_ignore_ascii_case("[Interface]")) {
-        match parse_wireguard_config(trimmed) {
+        match parse_wireguard_config(text) {
             Ok(servers) => batch.servers = servers,
             Err(error) => batch.fail(|| error),
         }
