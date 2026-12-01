@@ -14,6 +14,7 @@ env:
   CARGO_TERM_COLOR: always
   # Версия ядра для архива «всё в одном». Обновляется вручную после проверки.
   XRAY_VERSION: v26.11.9
+  TOR_EXPERT_VERSION: 16.0.3
 
 jobs:
   windows:
@@ -26,6 +27,10 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
           rustc --version
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.25.0"
 
       - uses: actions/cache@v4
         with:
@@ -62,6 +67,43 @@ jobs:
 
       - name: Build release
         run: cargo build --locked --release
+
+      - name: Build AmneziaWG Windows service host
+        shell: pwsh
+        run: |
+          $target = Join-Path $PWD "dist/VC-VPNClient/core/amneziawg"
+          New-Item -ItemType Directory -Force $target | Out-Null
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          go build -C tools/awg-helper -trimpath -ldflags="-s -w" -o (Join-Path $target "awg-helper.exe") .
+          Copy-Item xray/wintun.dll (Join-Path $target "wintun.dll")
+
+      - name: Download Tor Expert Bundle
+        shell: pwsh
+        run: |
+          $version = $env:TOR_EXPERT_VERSION
+          $archive = "tor-expert-bundle-windows-x86_64-$version.tar.gz"
+          $url = "https://dist.torproject.org/torbrowser/$version/$archive"
+          Invoke-WebRequest $url -OutFile tor-expert-bundle.tar.gz
+          $extract = Join-Path $PWD "tor-expert-bundle"
+          New-Item -ItemType Directory -Force $extract | Out-Null
+          tar -xzf tor-expert-bundle.tar.gz -C $extract
+          $tor = Get-ChildItem $extract -File -Filter tor.exe -Recurse | Select-Object -First 1
+          $lyrebird = Get-ChildItem $extract -File -Filter lyrebird.exe -Recurse | Select-Object -First 1
+          if (-not $tor) { throw "tor.exe is missing from Tor Expert Bundle" }
+          if (-not $lyrebird) { throw "lyrebird.exe is missing from Tor Expert Bundle" }
+          $target = Join-Path $PWD "dist/VC-VPNClient/core/tor"
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Copy-Item $tor.FullName (Join-Path $target "tor.exe")
+          Copy-Item $lyrebird.FullName (Join-Path $target "lyrebird.exe")
+          foreach ($directory in @($tor.Directory.FullName, $lyrebird.Directory.FullName)) {
+            Get-ChildItem $directory -File -Filter "*.dll" | ForEach-Object {
+              Copy-Item $_.FullName (Join-Path $target $_.Name) -Force
+            }
+          }
+          $docs = Get-ChildItem $extract -Directory -Filter "docs" -Recurse | Select-Object -First 1
+          if ($docs) { Copy-Item $docs.FullName (Join-Path $target "docs") -Recurse -Force }
 
       - name: Package
         shell: pwsh
